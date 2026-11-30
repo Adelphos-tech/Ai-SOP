@@ -13,7 +13,7 @@ import type {
   DetectorScore,
   FlaggedPassage,
 } from "./types";
-import { randomUUID } from "crypto";
+import { createHash, randomUUID } from "crypto";
 import {
   computeContentHash,
   listDetectorDescriptors,
@@ -117,6 +117,19 @@ function cacheSet(key: string, detection: DetectionResult, now: number) {
 export function sanitizeMessage(msg: string): string {
   const key = ryneKey();
   return key ? msg.split(key).join("[redacted]") : msg;
+}
+
+const LEDGER_ID_MAX = 36; // document_id/version_id are CHAR(36)
+
+/** documentKey is an internal dedup/cooldown key — the standalone module
+ *  passes composites like "standalone:<consultant-uuid>" that exceed the
+ *  ledger's CHAR(36) id columns. Long keys map to a deterministic
+ *  UUID-shaped token so reservation inserts and dedup compares stay
+ *  consistent without a schema change; short keys pass through verbatim. */
+function ledgerDocumentId(documentKey: string): string {
+  if (documentKey.length <= LEDGER_ID_MAX) return documentKey;
+  const h = createHash("sha256").update(documentKey).digest("hex");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`;
 }
 
 function cacheKey(documentKey: string, contentHash: string, detectors: string[]) {
@@ -336,7 +349,7 @@ export async function runDetection(
       op.actorId === (opts.actorId ?? null) &&
       op.studentId === (opts.ids?.studentId ?? null) &&
       op.applicationId === (opts.ids?.applicationId ?? null) &&
-      op.documentId === documentKey &&
+      op.documentId === ledgerDocumentId(documentKey) &&
       op.versionId === (opts.ids?.versionId ?? null) &&
       op.unitsKey === wantUnitsKey;
     let prior: OperationRecord | null | undefined;
@@ -367,7 +380,7 @@ export async function runDetection(
       ids: {
         studentId: opts.ids?.studentId,
         applicationId: opts.ids?.applicationId,
-        documentId: documentKey,
+        documentId: ledgerDocumentId(documentKey),
         versionId: opts.ids?.versionId,
       },
     });
