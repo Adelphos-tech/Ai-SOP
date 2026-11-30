@@ -13,7 +13,7 @@ import {
 } from "../src/lib/writing-review/ryne-models";
 import { runDocumentHumanize, estimateDocumentCostUsd } from "../src/lib/writing-review/document-humanizer";
 import { rewriteCostUsd } from "../src/lib/writing-review/rewrite";
-import { runnableTools } from "../src/lib/writing-review/detection";
+import { runnableTools, runDetection } from "../src/lib/writing-review/detection";
 import { listDetectorStatuses } from "../src/lib/writing-review/detectors";
 import { standaloneTextError, STANDALONE_MAX_WORDS } from "../src/lib/writing-review/standalone";
 import { priceSpec, estimateFor, getOperationEvents } from "../src/lib/writing-review/spend-ledger";
@@ -220,6 +220,28 @@ async function main() {
     }
     const evs = await getOperationEvents(opId);
     assert.ok(evs.some(e => e.documentId === "standalone"));
+  });
+
+  await check("standalone detection documentKey stays inside CHAR(36) ledger ids and dedups", async () => {
+    (globalThis.__MOCK_DB as any) = {};
+    const opId = randomUUID();
+    const key = `standalone:${randomUUID()}`; // 47 chars — over the ledger's CHAR(36)
+    const opts = {
+      content: SOP, detectors: ["GPTZERO"], confirmPaid: true,
+      baseVersionId: "standalone", operationId: opId, actorId: "cons-1", ids: {},
+      fetcher: (async () => new Response(JSON.stringify({ source: "gptzero", aiScore: 20, classification: "MIXED", details: { sentences: [] } }), { status: 200 })) as any,
+    };
+    const out = await runDetection(key, opts);
+    assert.equal(out.kind, "OK"); // would be NOT_CONFIGURED if the insert blew up on document_id length
+    const evs = await getOperationEvents(opId);
+    assert.ok(evs.length > 0);
+    assert.ok(evs.every(e => (e.documentId ?? "").length <= 36));
+    assert.match(evs[0].documentId ?? "", /^[0-9a-f]{8}-[0-9a-f]{4}-/); // deterministic UUID-shaped token
+    // Repeat with the same operationId — identity match must still hold,
+    // so the response is the friendly "already recorded" duplicate.
+    const dup = await runDetection(key, { ...opts, now: () => Date.now() + 11 * 60_000 }); // past cooldown + result-cache TTL
+    assert.equal(dup.kind, "DUPLICATE");
+    if (dup.kind === "DUPLICATE") assert.match(dup.notice, /already recorded/);
   });
 
   await check("VERIFIED_RYNE_MODELS stays the offline-safe fallback", () => {
