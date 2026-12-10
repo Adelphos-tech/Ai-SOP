@@ -10,6 +10,7 @@ import Link from "next/link";
 import Image from "next/image";
 import { usePathname } from "next/navigation";
 import { useNavigationGuard } from "./NavigationGuardContext";
+import { useCurrentConsultant } from "@/lib/auth/use-current-consultant";
 
 interface NavItem {
   href: string;
@@ -38,6 +39,11 @@ const ICONS = {
       <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.8} d="M9.5 3.5l1.7 4.3 4.3 1.7-4.3 1.7-1.7 4.3-1.7-4.3-4.3-1.7 4.3-1.7 1.7-4.3zM17.5 14l.9 2.1 2.1.9-2.1.9-.9 2.1-.9-2.1-2.1-.9 2.1-.9.9-2.1z" />
     </svg>
   ),
+  users: (
+    <svg className="w-[18px] h-[18px]" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.8} d="M15 19.25a3.5 3.5 0 00-6 0M12 11.75a3 3 0 100-6 3 3 0 000 6zM19.5 19.25a4.98 4.98 0 00-2.5-4.33M16 3.88a3 3 0 010 5.73M4.5 19.25a4.98 4.98 0 012.5-4.33M8 3.88a3 3 0 000 5.73" />
+    </svg>
+  ),
 };
 
 const NAV_ITEMS: NavItem[] = [
@@ -47,9 +53,15 @@ const NAV_ITEMS: NavItem[] = [
   { href: "/humanizer", label: "Humanizer & AI Check", icon: ICONS.humanizer },
 ];
 
+const ADMIN_NAV_ITEM: NavItem = { href: "/users", label: "Users", icon: ICONS.users };
+
 function NavList({ onNavigate }: { onNavigate?: () => void }) {
   const pathname = usePathname();
   const { checkGuard } = useNavigationGuard();
+  const consultant = useCurrentConsultant();
+
+  // "Users" is admin-only — every admin API still enforces requireAdmin().
+  const items = consultant?.role === "ADMIN" ? [...NAV_ITEMS, ADMIN_NAV_ITEM] : NAV_ITEMS;
 
   const handleClick = (href: string) => (e: React.MouseEvent) => {
     if (!checkGuard(href)) {
@@ -61,7 +73,7 @@ function NavList({ onNavigate }: { onNavigate?: () => void }) {
 
   return (
     <nav className="flex flex-col gap-0.5 px-3 mt-2" aria-label="Primary">
-      {NAV_ITEMS.map(item => {
+      {items.map(item => {
         const active =
           pathname === item.href ||
           (item.href !== "/" && pathname.startsWith(item.href + "/"));

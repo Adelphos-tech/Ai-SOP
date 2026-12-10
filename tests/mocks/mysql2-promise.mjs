@@ -6,6 +6,7 @@
 //
 //   globalThis.__MOCK_DB = {
 //     sessionRows:  { [tokenHash]: <JOIN row for getConsultantSession> },
+//     consultants:  { [id]: <consultants row incl. password_hash> },
 //     documents:    { [id]: <application_documents row> },
 //     applications: { [id]: <applications row> },
 //     versions:     { [documentId]: [<document_versions rows>] },
@@ -30,6 +31,10 @@ function db() {
 }
 
 const clone = (v) => JSON.parse(JSON.stringify(v));
+const sortByCreatedDesc = (a, b) => {
+  const t = new Date(b.created_at) - new Date(a.created_at);
+  return t !== 0 ? t : String(b.id).localeCompare(String(a.id));
+};
 // DECIMAL(14,6) emulation — real MySQL is exact at 6dp; raw JS floats
 // drift (0.06-0.02-0.02 !== 0.02) and would trip the guarded updates.
 const r6 = (n) => Math.round(n * 1e6) / 1e6;
@@ -58,9 +63,101 @@ async function exec(sql, params = []) {
     const row = store.sessionRows?.[params[0]];
     return [row ? [row] : []];
   }
+  // INSERT INTO consultant_sessions — materialize a JOIN-able row so
+  // getConsultantSession works right after a mocked login.
+  if (/^INSERT INTO consultant_sessions/.test(s)) {
+    if (!store.sessionRows) store.sessionRows = {};
+    const [id, consultantId, tokenHash, expiresAt] = params;
+    const c = store.consultants?.[consultantId] || {};
+    store.sessionRows[tokenHash] = {
+      session_id: id, expires_at: expiresAt, consultant_id: consultantId,
+      email: c.email, name: c.name, role: c.role,
+      organization_id: c.organization_id ?? null, is_active: c.is_active ?? 1,
+    };
+    return [{ affectedRows: 1 }];
+  }
+  if (/^DELETE FROM consultant_sessions WHERE consultant_id = \?/.test(s)) {
+    let n = 0;
+    for (const [k, row] of Object.entries(store.sessionRows ?? {})) {
+      if (row.consultant_id === params[0]) { delete store.sessionRows[k]; n++; }
+    }
+    return [{ affectedRows: n }];
+  }
+  if (/^DELETE FROM consultant_sessions WHERE token_hash = \?/.test(s)) {
+    const existed = !!store.sessionRows?.[params[0]];
+    if (store.sessionRows) delete store.sessionRows[params[0]];
+    return [{ affectedRows: existed ? 1 : 0 }];
+  }
+  if (/^DELETE FROM consultant_sessions WHERE id = \?/.test(s)) {
+    let n = 0;
+    for (const [k, row] of Object.entries(store.sessionRows ?? {})) {
+      if (row.session_id === params[0]) { delete store.sessionRows[k]; n++; }
+    }
+    return [{ affectedRows: n }];
+  }
   if (/^DELETE FROM consultant_sessions/.test(s)) {
     return [{ affectedRows: 1 }];
   }
+
+  // ---- consultants (admin user-management + login tests) ----
+  if (/^SELECT COUNT\(\*\) AS total, COALESCE\(SUM\(is_active\), 0\) AS active FROM consultants/.test(s)) {
+    const rows = Object.values(store.consultants ?? {});
+    return [[{ total: rows.length, active: rows.filter(r => !!r.is_active).length }]];
+  }
+  if (/^SELECT id FROM consultants WHERE role = 'ADMIN' AND is_active = TRUE/.test(s)) {
+    const rows = Object.values(store.consultants ?? {})
+      .filter(r => r.role === "ADMIN" && !!r.is_active)
+      .map(r => ({ id: r.id }));
+    return [rows];
+  }
+  if (/FROM consultants WHERE email = \?/.test(s)) {
+    const row = Object.values(store.consultants ?? {}).find(r => r.email === params[0]);
+    return [row ? [{ ...row }] : []];
+  }
+  if (/FROM consultants WHERE id = \?/.test(s)) {
+    const row = store.consultants?.[params[0]];
+    return [row ? [{ ...row }] : []];
+  }
+  if (/FROM consultants WHERE name LIKE \? OR email LIKE \?/.test(s)) {
+    const q = String(params[0]).replace(/%/g, "").toLowerCase();
+    const rows = Object.values(store.consultants ?? {})
+      .filter(r => r.name.toLowerCase().includes(q) || r.email.toLowerCase().includes(q))
+      .sort(sortByCreatedDesc)
+      .map(r => ({ ...r }));
+    return [rows];
+  }
+  if (/FROM consultants ORDER BY created_at DESC/.test(s)) {
+    const rows = Object.values(store.consultants ?? {})
+      .sort(sortByCreatedDesc)
+      .map(r => ({ ...r }));
+    return [rows];
+  }
+  if (/^INSERT INTO consultants/.test(s)) {
+    if (!store.consultants) store.consultants = {};
+    const [id, email, passwordHash, name, role] = params;
+    if (Object.values(store.consultants).some(r => r.email === email)) {
+      const err = new Error(`Duplicate entry '${email}' for key 'uq_consultants_email'`);
+      err.code = "ER_DUP_ENTRY";
+      throw err;
+    }
+    store.consultants[id] = {
+      id, email, password_hash: passwordHash, name, role,
+      organization_id: null, is_active: 1,
+      created_at: new Date(), updated_at: new Date(),
+    };
+    return [{ affectedRows: 1 }];
+  }
+  if (/^UPDATE consultants SET /.test(s)) {
+    const m = s.match(/^UPDATE consultants SET (.+?) WHERE id = \?$/);
+    const cols = m[1].split(",").map(x => x.trim().split(/\s+/)[0]);
+    const id = params[params.length - 1];
+    const row = store.consultants?.[id];
+    if (!row) return [{ affectedRows: 0 }];
+    cols.forEach((col, i) => { row[col] = params[i]; });
+    row.updated_at = new Date();
+    return [{ affectedRows: 1 }];
+  }
+
   if (/^SELECT \* FROM application_documents WHERE id = \?$/.test(s)) {
     const row = store.documents?.[params[0]];
     return [row ? [row] : []];
