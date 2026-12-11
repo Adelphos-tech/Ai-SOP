@@ -95,6 +95,12 @@ async function main() {
     assert.equal(c.code, "AUTH_ERROR");
     assert.equal(c.retryable, false);
   });
+  await check("unrecognized 403 → FORBIDDEN, fatal, not retryable", () => {
+    const c = classifyRyneHttpError(403, { error_msg: "access denied for this endpoint" });
+    assert.equal(c.code, "FORBIDDEN");
+    assert.equal(c.retryable, false);
+    assert.ok(FATAL_HUMANIZER_CODES.has(c.code));
+  });
   await check("500 → PROVIDER_ERROR, retryable", () => {
     const c = classifyRyneHttpError(500, { error_msg: "oops" });
     assert.equal(c.code, "PROVIDER_ERROR");

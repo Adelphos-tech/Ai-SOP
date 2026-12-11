@@ -250,7 +250,7 @@ export type HumanizerCall =
  *  applies to every section, so the caller aborts sibling calls and
  *  never corrupt-retries. */
 export const FATAL_HUMANIZER_CODES = new Set([
-  "AUTH_ERROR", "INSUFFICIENT_CREDITS", "UPGRADE_REQUIRED",
+  "AUTH_ERROR", "INSUFFICIENT_CREDITS", "UPGRADE_REQUIRED", "FORBIDDEN",
 ]);
 
 /**
@@ -289,6 +289,13 @@ export function classifyRyneHttpError(status: number, body: any): { code: string
   }
   if (status === 200 || status === 0) {
     return { code: "PROVIDER_ERROR", message: sanitizeMessage(`Ryne rejected the request${detail ? ` — ${detail.slice(0, 300)}` : ""}`), retryable: false };
+  }
+  if (status === 403) {
+    return {
+      code: "FORBIDDEN",
+      message: "Ryne refused the request (HTTP 403). Check the Ryne account's API credits and plan tier.",
+      retryable: false,
+    };
   }
   return {
     code: "PROVIDER_ERROR",

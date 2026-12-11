@@ -357,7 +357,8 @@ export async function claimRunForResume(runId: string, staleAfterMs = 15_000): P
     LEFT JOIN generation_runs newer
            ON newer.document_id = g.document_id
           AND newer.attempt_seq > g.attempt_seq
-        SET g.status = 'RUNNING', g.last_heartbeat_at = NOW(3)
+        SET g.status = 'RUNNING', g.last_heartbeat_at = NOW(3),
+            g.recovery_count = g.recovery_count + 1
       WHERE g.id = ? AND (
         g.status IN (${runStatusInSql(RESUME_CLAIMABLE_RUN_STATUSES)})
         OR (g.status = 'RUNNING' AND (g.last_heartbeat_at IS NULL
