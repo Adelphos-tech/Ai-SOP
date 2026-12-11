@@ -121,7 +121,9 @@ export async function GET(req: NextRequest) {
       // Normalized client contract — stable code + friendly copy only.
       failureCode: normalized?.code ?? null,
       failureMessage: normalized?.userMessage ?? null,
+      failureAction: normalized?.action ?? null,
       recoverable: normalized?.recoverable ?? false,
+      resumable: normalized?.resumable ?? false,
       warnings: warnings.map(w => ({ code: w.code, message: w.message })),
       documentGenerationStatus: doc.generation_status,
       reviewStatus: doc.review_status,

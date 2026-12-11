@@ -81,14 +81,18 @@ await check("D: COMPLETED_WITH_WARNINGS → refresh + clear", () => {
   assert.equal(d.refreshDocument, true);
 });
 
-// ---------- E. FAILED → stops progress ----------
-await check("E: FAILED current run → clear generating, no refresh", () => {
+// ---------- E. FAILED → stops progress + refreshes document ----------
+// refreshDocument is REQUIRED: the page derives "still generating" from
+// document.generationStatus — without the reload the stale in-memory
+// flag keeps generationActive true and the progress card renders a
+// frozen frame forever (prod 2026-12-11: zombie "Generating 113:02").
+await check("E: FAILED current run → clear generating + refresh document", () => {
   const d = decidePollAction({
     status: "FAILED", generationId: "run-1", startedAt: "2026-10-02T07:48:00Z",
     generating: true, liveGenerationId: "run-1", lastSubmitAt: Date.parse("2026-10-02T07:47:59Z"),
   });
   assert.equal(d.clearGenerating, true);
-  assert.equal(d.refreshDocument, false);
+  assert.equal(d.refreshDocument, true);
 });
 
 // ---------- F. RECOVERING → stays active ----------

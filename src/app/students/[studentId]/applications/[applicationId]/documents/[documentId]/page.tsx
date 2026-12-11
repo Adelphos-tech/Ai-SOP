@@ -728,9 +728,31 @@ export default function DocumentWorkspacePage() {
           saved checkpoint; completed paid steps are never re-billed. */}
       {!generationActive && liveStatus?.status === "FAILED" && document?.generationStatus !== "GENERATED" && (
         <div className="mb-8 p-4 bg-dvivid-error-light border border-dvivid-error/20 rounded-input">
+          <div className="flex items-center gap-2 mb-1.5">
+            <span className={`inline-block px-2 py-0.5 rounded text-[11px] font-semibold ${
+              liveStatus.resumable
+                ? "bg-dvivid-primary-light text-dvivid-primary"
+                : liveStatus.failureAction === "contact_admin"
+                  ? "bg-gray-200 text-dvivid-text-secondary"
+                  : "bg-dvivid-warning-light text-dvivid-warning"
+            }`}>
+              {liveStatus.resumable
+                ? "Recovering automatically"
+                : liveStatus.failureAction === "contact_admin"
+                  ? "Administrator action needed"
+                  : liveStatus.failureAction === "complete_fields"
+                    ? "Information needed"
+                    : "Safe to retry"}
+            </span>
+          </div>
           <p className="text-sm font-medium text-dvivid-error mb-1">
-            {liveStatus.failureMessage || "Generation couldn't finish."}
+            {liveStatus.failureMessage || "Generation couldn't finish. Your completed work is saved — click Try Again to continue."}
           </p>
+          {liveStatus.resumable && (
+            <p className="text-sm text-dvivid-text-secondary mb-1">
+              The system may still resume on its own — you can also try again yourself.
+            </p>
+          )}
           {typeof liveStatus.completedStages === "number" && liveStatus.completedStages > 0 && (
             <p className="text-sm text-dvivid-text-secondary mb-1">
               {liveStatus.completedStages} of {liveStatus.totalStages || 6} steps completed — your work has been saved.
@@ -740,14 +762,22 @@ export default function DocumentWorkspacePage() {
             <p className="text-sm text-dvivid-text-secondary mb-1">An existing draft is available below.</p>
           )}
           <div className="flex items-center gap-3 mt-2">
-            {versions.length === 0 && (
+            {versions.length === 0 && (liveStatus.failureAction ?? "retry") === "retry" && (
               <button
                 onClick={handleGenerate}
                 disabled={generating}
                 className="px-4 py-1.5 text-sm font-medium text-white bg-dvivid-error rounded-input hover:opacity-90 disabled:opacity-50"
               >
-                {liveStatus.recoverable ? "Retry Generation" : "Try Again"}
+                {liveStatus.recoverable ? "Try Again" : "Generate Again"}
               </button>
+            )}
+            {liveStatus.failureAction === "complete_fields" && (
+              <Link
+                href={`/students/${studentId}/applications/${applicationId}/intake/missing`}
+                className="px-4 py-1.5 text-sm font-medium text-white bg-dvivid-primary rounded-input hover:opacity-90"
+              >
+                Complete Missing Information
+              </Link>
             )}
           </div>
         </div>

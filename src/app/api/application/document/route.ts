@@ -8,6 +8,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createDocument, createOfficialDocument, getDocument, listApplicationDocuments } from "@/lib/application/application-repository";
 import { getDefaultTemplate } from "@/lib/application/default-templates";
+import { PUBLIC_INTERNAL_ERROR_MESSAGE } from "@/lib/errors/public-error";
 import {
   CreateDocumentInput,
   isValidDocumentType,
@@ -145,7 +146,7 @@ export async function POST(request: NextRequest) {
   } catch (error: any) {
     if (error instanceof AuthError) return authErrorResponse(error);
     return NextResponse.json(
-      { error: error?.message || "Internal server error" },
+      { error: PUBLIC_INTERNAL_ERROR_MESSAGE },
       { status: 500 },
     );
   }
@@ -215,7 +216,7 @@ export async function GET(request: NextRequest) {
   } catch (error: any) {
     if (error instanceof AuthError) return authErrorResponse(error);
     return NextResponse.json(
-      { error: error?.message || "Internal server error" },
+      { error: PUBLIC_INTERNAL_ERROR_MESSAGE },
       { status: 500 },
     );
   }

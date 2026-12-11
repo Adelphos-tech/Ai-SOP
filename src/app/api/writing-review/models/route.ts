@@ -13,6 +13,7 @@ import {
   AuthError,
 } from "@/lib/auth/consultant-session";
 import { listRyneModels, VERIFIED_RYNE_MODELS, DEFAULT_RYNE_MODEL } from "@/lib/writing-review/ryne-models";
+import { PUBLIC_INTERNAL_ERROR_MESSAGE } from "@/lib/errors/public-error";
 
 export async function GET(request: NextRequest) {
   try {
@@ -21,6 +22,6 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ models, defaultModel: DEFAULT_RYNE_MODEL });
   } catch (e: any) {
     if (e instanceof AuthError) return authErrorResponse(e);
-    return NextResponse.json({ error: e?.message || "Internal server error" }, { status: 500 });
+    return NextResponse.json({ error: PUBLIC_INTERNAL_ERROR_MESSAGE }, { status: 500 });
   }
 }

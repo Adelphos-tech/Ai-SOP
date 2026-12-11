@@ -26,6 +26,7 @@ import { listDetectorDescriptors } from "@/lib/writing-review/detectors";
 import { exportLimiter } from "@/lib/concurrency/resource-limiter";
 import { ResourceBusyError } from "@/lib/concurrency/resource-limiter";
 import { computeContentHash } from "@/lib/writing-review/detectors";
+import { PUBLIC_INTERNAL_ERROR_MESSAGE } from "@/lib/errors/public-error";
 
 const KNOWN_DETECTORS = new Set(listDetectorDescriptors().map(d => d.detector));
 const MAX_PASSAGES = 500;
@@ -139,6 +140,6 @@ export async function POST(request: NextRequest) {
     if (e instanceof ResourceBusyError) {
       return NextResponse.json({ error: "PDF service is busy — try again shortly." }, { status: 429 });
     }
-    return NextResponse.json({ error: e?.message || "PDF generation failed." }, { status: 500 });
+    return NextResponse.json({ error: PUBLIC_INTERNAL_ERROR_MESSAGE }, { status: 500 });
   }
 }

@@ -29,6 +29,7 @@ import { runRewrite } from "@/lib/writing-review/rewrite";
 import { runDocumentHumanize } from "@/lib/writing-review/document-humanizer";
 import { checkRewrite, isFixableFinding } from "@/lib/writing-review/fix-batch";
 import { normalizeRyneModel } from "@/lib/writing-review/ryne-models";
+import { PUBLIC_INTERNAL_ERROR_MESSAGE } from "@/lib/errors/public-error";
 
 async function loadReviewContext(request: NextRequest) {
   // Brick 4A: real session auth — requireConsultantSession() is a
@@ -51,7 +52,7 @@ async function loadReviewContext(request: NextRequest) {
   try {
     await validateDocumentOwnership(documentId, applicationId, studentId);
   } catch (err: any) {
-    return { error: NextResponse.json({ error: err?.message || "Access denied" }, { status: 403 }) };
+    return { error: NextResponse.json({ error: "You don't have access to this document." }, { status: 403 }) };
   }
   const document = await getDocument(documentId);
   if (!document) {
@@ -107,7 +108,7 @@ export async function GET(request: NextRequest) {
     });
   } catch (error: any) {
     if (error instanceof AuthError) return authErrorResponse(error);
-    return NextResponse.json({ error: error?.message || "Internal server error" }, { status: 500 });
+    return NextResponse.json({ error: PUBLIC_INTERNAL_ERROR_MESSAGE }, { status: 500 });
   }
 }
 
@@ -296,6 +297,6 @@ export async function POST(request: NextRequest) {
     }
   } catch (error: any) {
     if (error instanceof AuthError) return authErrorResponse(error);
-    return NextResponse.json({ error: error?.message || "Internal server error" }, { status: 500 });
+    return NextResponse.json({ error: PUBLIC_INTERNAL_ERROR_MESSAGE }, { status: 500 });
   }
 }

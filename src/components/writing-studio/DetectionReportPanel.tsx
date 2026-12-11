@@ -174,7 +174,7 @@ export default function DetectionReportPanel({ version, config, apiUrl, pdfUrl, 
       });
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
-        setNotice(data.error || `PDF download failed (HTTP ${res.status}).`);
+        setNotice(data.error || "The report could not be downloaded. Please try again.");
         return;
       }
       const blob = await res.blob();
@@ -220,7 +220,7 @@ export default function DetectionReportPanel({ version, config, apiUrl, pdfUrl, 
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.suggestion) {
-        setRw({ busy: false, error: data.error || `Rewrite failed (HTTP ${res.status}).` });
+        setRw({ busy: false, error: data.error || "The rewrite could not be completed. Please try again." });
         return;
       }
       // Never offer a rewrite that dropped facts or broke the sentence.
@@ -312,7 +312,7 @@ export default function DetectionReportPanel({ version, config, apiUrl, pdfUrl, 
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok || !data.suggestion?.content) {
-          return { ok: false as const, error: data.error || `Rewrite failed (HTTP ${res.status}).` };
+          return { ok: false as const, error: data.error || "The rewrite could not be completed. Please try again." };
         }
         return { ok: true as const, replacement: data.suggestion.content };
       },
@@ -339,7 +339,7 @@ export default function DetectionReportPanel({ version, config, apiUrl, pdfUrl, 
         body: JSON.stringify({ action: "recheck", detectors: selected, confirmPaid: true, operationId: crypto.randomUUID() }),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) { setNotice(data.error || `Report failed (HTTP ${res.status}).`); return; }
+      if (!res.ok) { setNotice(data.error || "The detection report could not be generated. Please try again."); return; }
       if (data.notice) setNotice(data.notice);
       const d = data.detection as DetectionResult | undefined;
       if (!d || !d.scores?.some(s => selected.includes(s.detector) && (s.status === "SCORED" || s.status === "ERROR"))) return;

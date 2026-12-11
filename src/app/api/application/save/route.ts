@@ -7,6 +7,7 @@
 // ============================================================
 
 import { NextRequest, NextResponse } from "next/server";
+import { PUBLIC_INTERNAL_ERROR_MESSAGE } from "@/lib/errors/public-error";
 import {
   createStudent,
   getStudentByEmail,
@@ -166,7 +167,7 @@ export async function POST(request: NextRequest) {
   } catch (error: any) {
     if (error instanceof AuthError) return authErrorResponse(error);
     return NextResponse.json(
-      { error: error?.message || "Internal server error" },
+      { error: PUBLIC_INTERNAL_ERROR_MESSAGE },
       { status: 500 },
     );
   }

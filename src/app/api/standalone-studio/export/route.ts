@@ -15,6 +15,7 @@ import {
 import { generateDocx } from "@/lib/application/document-export";
 import { generateTextPdf } from "@/lib/writing-review/plain-export";
 import { standaloneTextError } from "@/lib/writing-review/standalone";
+import { PUBLIC_INTERNAL_ERROR_MESSAGE } from "@/lib/errors/public-error";
 
 export async function POST(request: NextRequest) {
   try {
@@ -49,6 +50,6 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "format must be docx or pdf" }, { status: 400 });
   } catch (e: any) {
     if (e instanceof AuthError) return authErrorResponse(e);
-    return NextResponse.json({ error: e?.message || "Export failed" }, { status: 500 });
+    return NextResponse.json({ error: PUBLIC_INTERNAL_ERROR_MESSAGE }, { status: 500 });
   }
 }

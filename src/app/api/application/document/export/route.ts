@@ -29,6 +29,7 @@ import {
   AuthError,
 } from "@/lib/auth/consultant-session";
 import { ResourceBusyError } from "@/lib/concurrency/resource-limiter";
+import { PUBLIC_INTERNAL_ERROR_MESSAGE } from "@/lib/errors/public-error";
 
 export async function POST(request: NextRequest) {
   try {
@@ -61,7 +62,7 @@ export async function POST(request: NextRequest) {
       await validateDocumentOwnership(body.documentId, body.applicationId, body.studentId);
     } catch (err: any) {
       return NextResponse.json(
-        { error: err?.message || "Access denied" },
+        { error: "You don't have access to this document." },
         { status: 403 },
       );
     }
@@ -72,7 +73,7 @@ export async function POST(request: NextRequest) {
       version = await validateVersionOwnership(body.versionId, body.documentId);
     } catch (err: any) {
       return NextResponse.json(
-        { error: err?.message || "Version access denied" },
+        { error: "You don't have access to this document." },
         { status: 403 },
       );
     }
@@ -153,7 +154,7 @@ export async function POST(request: NextRequest) {
       );
     }
     return NextResponse.json(
-      { error: error?.message || "Internal server error" },
+      { error: PUBLIC_INTERNAL_ERROR_MESSAGE },
       { status: 500 },
     );
   }

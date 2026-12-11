@@ -16,6 +16,7 @@ import { generateDetectionReportPdf } from "@/lib/writing-review/report-pdf";
 import { listDetectorDescriptors } from "@/lib/writing-review/detectors";
 import { STANDALONE_MAX_CHARS, standaloneTextError } from "@/lib/writing-review/standalone";
 import { countWords } from "@/lib/writing-review/document-structure";
+import { PUBLIC_INTERNAL_ERROR_MESSAGE } from "@/lib/errors/public-error";
 
 const KNOWN_DETECTORS = new Set(listDetectorDescriptors().map(d => d.detector));
 const MAX_PASSAGES = 500;
@@ -70,6 +71,6 @@ export async function POST(request: NextRequest) {
     });
   } catch (e: any) {
     if (e instanceof AuthError) return authErrorResponse(e);
-    return NextResponse.json({ error: e?.message || "Report failed" }, { status: 500 });
+    return NextResponse.json({ error: PUBLIC_INTERNAL_ERROR_MESSAGE }, { status: 500 });
   }
 }

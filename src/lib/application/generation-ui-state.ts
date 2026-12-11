@@ -89,7 +89,13 @@ export function decidePollAction(args: {
       // yet. Ignore it and keep polling.
       return { updateLive: false, clearGenerating: false, refreshDocument: false, clearError: false };
     }
-    return { updateLive: true, clearGenerating: true, refreshDocument: false, clearError: false };
+    // refreshDocument is REQUIRED here: the page derives "still
+    // generating" partly from document.generationStatus, which the
+    // server has already flipped to FAILED/CANCELLED. Without the
+    // reload the stale in-memory flag keeps generationActive true and
+    // the progress card renders a frozen frame forever instead of the
+    // terminal card (prod 2026-12-11: zombie "Generating 113:02").
+    return { updateLive: true, clearGenerating: true, refreshDocument: true, clearError: false };
   }
 
   // Active, IDLE, or unknown — always update the live status.

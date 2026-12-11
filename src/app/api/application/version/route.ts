@@ -18,6 +18,7 @@ import {
   getApplication,
 } from "@/lib/application/application-repository";
 import { CreateDocumentVersionInput } from "@/lib/application/application-types";
+import { PUBLIC_INTERNAL_ERROR_MESSAGE } from "@/lib/errors/public-error";
 import {
   requireConsultantSession,
   authorizeStudentAccess,
@@ -62,7 +63,7 @@ export async function POST(request: NextRequest) {
         await validateDocumentOwnership(body.documentId, body.applicationId, body.studentId);
       } catch (err: any) {
         return NextResponse.json(
-          { error: err?.message || "Access denied" },
+          { error: "You don't have access to this version." },
           { status: 403 },
         );
       }
@@ -109,7 +110,7 @@ export async function POST(request: NextRequest) {
   } catch (error: any) {
     if (error instanceof AuthError) return authErrorResponse(error);
     return NextResponse.json(
-      { error: error?.message || "Internal server error" },
+      { error: PUBLIC_INTERNAL_ERROR_MESSAGE },
       { status: 500 },
     );
   }
@@ -140,7 +141,7 @@ export async function GET(request: NextRequest) {
   } catch (error: any) {
     if (error instanceof AuthError) return authErrorResponse(error);
     return NextResponse.json(
-      { error: error?.message || "Internal server error" },
+      { error: PUBLIC_INTERNAL_ERROR_MESSAGE },
       { status: 500 },
     );
   }

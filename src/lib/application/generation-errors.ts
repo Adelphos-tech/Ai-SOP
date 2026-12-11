@@ -2,11 +2,16 @@
  * @file generation-errors.ts
  * Central generation-failure classification. Single source of truth for:
  *   raw internal error → failure class → stable client code → friendly
- *   message → recovery policy.
+ *   message → recommended action → recovery policy.
  *
  * The frontend/status endpoint must NEVER surface raw strings like
  * "STAGE_TIMEOUT:factReviewer", "invalid_enum_value", or provider 4xx/5xx
  * bodies — everything normalizes through here.
+ *
+ * COPY STANDARD for every userMessage — always three beats, in order:
+ *   1. What happened        — one plain sentence, no jargon
+ *   2. Their work is safe   — what was saved, if anything
+ *   3. What to do now       — exactly one concrete action
  */
 
 export type GenerationFailureClass =
@@ -20,12 +25,21 @@ export type GenerationFailureClass =
   | "USER_ACTION_REQUIRED"    // consultant must act (e.g. conflict, blocked)
   | "INTERNAL";               // pipeline invariant bug — generic message
 
+/** What the UI should offer the user to do next. */
+export type GenerationErrorAction =
+  | "retry"            // show "Try Again" — resumes from last saved step
+  | "complete_fields"  // link to the missing-information intake page
+  | "contact_admin"    // only an administrator can unblock this
+  | "none";            // informational — no action needed
+
 export interface NormalizedGenerationError {
   /** Stable client code — the ONLY code the UI should branch on. */
   code: string;
   class: GenerationFailureClass;
   /** Consultant-facing copy — no stage names, no provider jargon. */
   userMessage: string;
+  /** The single next step the UI should present. */
+  action: GenerationErrorAction;
   /** A retry/resume can plausibly succeed. */
   recoverable: boolean;
   /** A provider response may still be running — hold for auto-resume. */
@@ -35,7 +49,8 @@ export interface NormalizedGenerationError {
 const DEFAULT: NormalizedGenerationError = {
   code: "GENERATION_INTERNAL_ERROR",
   class: "INTERNAL",
-  userMessage: "Generation stopped because of an internal error. Your completed work is saved — retry continues from the last successful step.",
+  action: "retry",
+  userMessage: "Something went wrong on our side while writing the document. Your completed work is saved — click Try Again to continue from the last successful step.",
   recoverable: true,
   resumable: false,
 };
@@ -52,7 +67,8 @@ const RULES: Rule[] = [
     out: {
       code: "GENERATION_PROVIDER_DELAY",
       class: "TRANSIENT_PROVIDER",
-      userMessage: "Generation is taking longer than expected. D-Vivid is recovering automatically — your completed steps are saved.",
+      action: "retry",
+      userMessage: "The AI service is taking longer than expected. Your completed steps are saved — D-Vivid will keep trying to recover automatically, or you can click Try Again.",
       recoverable: true,
       resumable: true, // provider response may still be in_progress
     },
@@ -62,7 +78,8 @@ const RULES: Rule[] = [
     out: {
       code: "GENERATION_TIME_LIMIT",
       class: "TECHNICAL_RECOVERABLE",
-      userMessage: "Generation exceeded the maximum allowed time. Completed steps are saved — retry continues where it stopped.",
+      action: "retry",
+      userMessage: "Generation ran out of time before finishing. Your completed steps are saved — click Try Again to continue from where it stopped.",
       recoverable: true,
       resumable: false,
     },
@@ -77,7 +94,8 @@ const RULES: Rule[] = [
     out: {
       code: "GENERATION_STATE_PERSISTENCE_FAILED",
       class: "TECHNICAL_RECOVERABLE",
-      userMessage: "Generation paused because progress could not be saved safely. Completed steps are preserved — retry resumes without repeating paid work.",
+      action: "retry",
+      userMessage: "Generation paused because your progress could not be saved safely. Nothing is lost — click Try Again to continue without repeating completed steps.",
       recoverable: true,
       resumable: true,
     },
@@ -87,7 +105,8 @@ const RULES: Rule[] = [
     out: {
       code: "GENERATION_CHECKPOINT_PERSISTENCE_FAILED",
       class: "TECHNICAL_RECOVERABLE",
-      userMessage: "Generation paused because a completed step could not be saved. Retry resumes without repeating paid work.",
+      action: "retry",
+      userMessage: "Generation paused because a completed step could not be saved. Nothing is lost — click Try Again to continue without repeating completed steps.",
       recoverable: true,
       resumable: true,
     },
@@ -97,7 +116,8 @@ const RULES: Rule[] = [
     out: {
       code: "SCHEMA_MIGRATION_REQUIRED",
       class: "INTERNAL",
-      userMessage: "Generation is temporarily unavailable because the application database requires an update.",
+      action: "contact_admin",
+      userMessage: "Generation is temporarily unavailable while the system is being updated. Please try again later — if it continues, contact your administrator.",
       recoverable: false,
       resumable: false,
     },
@@ -107,7 +127,8 @@ const RULES: Rule[] = [
     out: {
       code: "GENERATION_SUPERSEDED",
       class: "USER_ACTION_REQUIRED",
-      userMessage: "A newer generation run now owns this document.",
+      action: "none",
+      userMessage: "A newer generation has replaced this one. Refresh the page to see the latest result.",
       recoverable: false,
       resumable: false,
     },
@@ -117,7 +138,8 @@ const RULES: Rule[] = [
     out: {
       code: "GENERATION_NOT_RESUMABLE",
       class: "USER_ACTION_REQUIRED",
-      userMessage: "This generation run is no longer active — it was cancelled, completed, or superseded.",
+      action: "retry",
+      userMessage: "This generation is no longer active — it was cancelled, completed, or replaced. You can start a new one.",
       recoverable: false,
       resumable: false,
     },
@@ -129,7 +151,8 @@ const RULES: Rule[] = [
     out: {
       code: "PROVIDER_INVALID_REQUEST",
       class: "INTERNAL",
-      userMessage: "Generation stopped because of an internal error. Your completed work has been saved — retry continues from the last successful step.",
+      action: "retry",
+      userMessage: "Something went wrong on our side while writing the document. Your completed work is saved — click Try Again to continue from the last successful step.",
       recoverable: true,
       resumable: false,
     },
@@ -139,7 +162,8 @@ const RULES: Rule[] = [
     out: {
       code: "PROVIDER_QUOTA",
       class: "TECHNICAL_FATAL",
-      userMessage: "The AI service quota is exhausted. Please contact the administrator.",
+      action: "contact_admin",
+      userMessage: "The AI service quota is used up, so generation cannot run right now. Please contact your administrator to restore it.",
       recoverable: false,
       resumable: false,
     },
@@ -149,7 +173,8 @@ const RULES: Rule[] = [
     out: {
       code: "GENERATION_PROVIDER_DELAY",
       class: "TRANSIENT_PROVIDER",
-      userMessage: "The AI service is rate-limited right now. Completed steps are saved — retry continues where it stopped.",
+      action: "retry",
+      userMessage: "The AI service is busy right now. Your completed steps are saved — wait a few minutes, then click Try Again to continue where it stopped.",
       recoverable: true,
       resumable: false,
     },
@@ -159,7 +184,8 @@ const RULES: Rule[] = [
     out: {
       code: "GENERATION_PROVIDER_DELAY",
       class: "TRANSIENT_PROVIDER",
-      userMessage: "The AI service is temporarily unavailable. Completed steps are saved — retry continues where it stopped.",
+      action: "retry",
+      userMessage: "The AI service is temporarily unavailable. Your completed steps are saved — wait a moment, then click Try Again to continue where it stopped.",
       recoverable: true,
       resumable: false,
     },
@@ -169,7 +195,8 @@ const RULES: Rule[] = [
     out: {
       code: "GENERATION_PROVIDER_TRUNCATED",
       class: "TECHNICAL_RECOVERABLE",
-      userMessage: "The AI response ended early. Completed steps are saved — retry continues where it stopped.",
+      action: "retry",
+      userMessage: "The AI response ended before it finished. Your completed steps are saved — click Try Again to continue where it stopped.",
       recoverable: true,
       resumable: false,
     },
@@ -179,7 +206,8 @@ const RULES: Rule[] = [
     out: {
       code: "GENERATION_CONTENT_FILTERED",
       class: "USER_ACTION_REQUIRED",
-      userMessage: "The AI provider's safety filter blocked part of this document. Review the applicant information and try again.",
+      action: "complete_fields",
+      userMessage: "The AI provider's safety filter blocked part of this document. Review the applicant information, adjust anything sensitive, and try again.",
       recoverable: false,
       resumable: false,
     },
@@ -191,7 +219,8 @@ const RULES: Rule[] = [
     out: {
       code: "GENERATION_STAGE_RECOVERY_REQUIRED",
       class: "TECHNICAL_RECOVERABLE",
-      userMessage: "A processing step produced an unexpected format. Completed steps are saved — retry continues where it stopped.",
+      action: "retry",
+      userMessage: "A processing step produced an unexpected result. Your completed steps are saved — click Try Again to continue where it stopped.",
       recoverable: true,
       resumable: false,
     },
@@ -203,7 +232,8 @@ const RULES: Rule[] = [
     out: {
       code: "GENERATION_INTERNAL_ERROR",
       class: "INTERNAL",
-      userMessage: "Generation stopped because of an internal error. Your completed work has been saved — retry continues from the last successful step.",
+      action: "retry",
+      userMessage: "Something went wrong on our side while writing the document. Your completed work is saved — click Try Again to continue from the last successful step.",
       recoverable: true,
       resumable: false,
     },
@@ -215,7 +245,8 @@ const RULES: Rule[] = [
     out: {
       code: "GENERATION_INPUT_INCOMPLETE",
       class: "DATA_MISSING",
-      userMessage: "Some required applicant information is missing. Complete the flagged fields and try again.",
+      action: "complete_fields",
+      userMessage: "Some required applicant information is missing, so the document can't be written yet. Complete the flagged fields and try again.",
       recoverable: false,
       resumable: false,
     },
@@ -225,7 +256,8 @@ const RULES: Rule[] = [
     out: {
       code: "GENERATION_ALREADY_IN_PROGRESS",
       class: "USER_ACTION_REQUIRED",
-      userMessage: "A generation is already running for this document.",
+      action: "none",
+      userMessage: "A generation is already running for this document. You can watch its progress or wait for it to finish.",
       recoverable: false,
       resumable: false,
     },
@@ -235,7 +267,8 @@ const RULES: Rule[] = [
     out: {
       code: "GENERATION_STAGE_RECOVERY_REQUIRED",
       class: "TECHNICAL_RECOVERABLE",
-      userMessage: "The final verification produced an unexpected result. Completed steps are saved — retry continues where it stopped.",
+      action: "retry",
+      userMessage: "The final check produced an unexpected result. Your completed steps are saved — click Try Again to continue where it stopped.",
       recoverable: true,
       resumable: false,
     },
@@ -245,7 +278,8 @@ const RULES: Rule[] = [
     out: {
       code: "GENERATION_CANCELLED",
       class: "USER_ACTION_REQUIRED",
-      userMessage: "Generation was cancelled.",
+      action: "none",
+      userMessage: "Generation was cancelled. No draft was saved — you can start a new one whenever you're ready.",
       recoverable: false,
       resumable: false,
     },

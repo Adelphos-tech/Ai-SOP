@@ -15,6 +15,7 @@ import {
 } from "@/lib/auth/consultant-session";
 import { runDetection } from "@/lib/writing-review/detection";
 import { STANDALONE_VERSION_ID, UUID_RE, standaloneTextError } from "@/lib/writing-review/standalone";
+import { PUBLIC_INTERNAL_ERROR_MESSAGE } from "@/lib/errors/public-error";
 
 export async function POST(request: NextRequest) {
   try {
@@ -58,6 +59,6 @@ export async function POST(request: NextRequest) {
     }
   } catch (e: any) {
     if (e instanceof AuthError) return authErrorResponse(e);
-    return NextResponse.json({ error: e?.message || "Internal server error" }, { status: 500 });
+    return NextResponse.json({ error: PUBLIC_INTERNAL_ERROR_MESSAGE }, { status: 500 });
   }
 }

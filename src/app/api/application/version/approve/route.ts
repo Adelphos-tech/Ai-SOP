@@ -8,6 +8,7 @@
 // ============================================================
 
 import { NextRequest, NextResponse } from "next/server";
+import { PUBLIC_INTERNAL_ERROR_MESSAGE } from "@/lib/errors/public-error";
 import {
   approveDocumentVersion,
   validateDocumentOwnership,
@@ -47,7 +48,7 @@ export async function POST(request: NextRequest) {
       await validateDocumentOwnership(body.documentId, body.applicationId, body.studentId);
     } catch (err: any) {
       return NextResponse.json(
-        { error: err?.message || "Access denied" },
+        { error: "You don't have access to this version." },
         { status: 403 },
       );
     }

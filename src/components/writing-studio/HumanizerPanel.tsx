@@ -187,7 +187,7 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
         }),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) { setNotice({ tone: "error", text: data.error || `Check failed (HTTP ${res.status}).` }); return; }
+      if (!res.ok) { setNotice({ tone: "error", text: data.error || "The check could not be completed. Please try again." }); return; }
       const s = (data.detection?.scores ?? []).find((x: DetectorScore) => x.detector === detector && x.status === "SCORED");
       if (!s || typeof s.scorePercent !== "number") {
         setNotice({ tone: "error", text: `${DETECTOR_NAMES[detector]} returned no numeric score for this text — nothing was assumed.` });
@@ -251,7 +251,7 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
       });
       pendingOpRef.current = null; // a response arrived — the next click is a new operation
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) { setNotice({ tone: "error", text: data.error || `Humanizing failed (HTTP ${res.status}).` }); return; }
+      if (!res.ok) { setNotice({ tone: "error", text: data.error || "Humanizing could not be completed. Please try again." }); return; }
       const r = data.result as DocumentHumanizeResult;
       setResult(r); setEdited(null); setApplied(false); setView("humanized");
       const warnings = [
