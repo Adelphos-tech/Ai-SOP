@@ -72,15 +72,22 @@ function generateContractId(): string {
  *   - contractId (Date.now + Math.random)
  *   - createdAt (ISO timestamp)
  *   - contractSemanticHash (self-reference)
+ *   - responseComponents[].verifiedAt — build-time stamp (new Date() in
+ *     buildGenerationArtifacts), not semantic content. Hashing it makes a
+ *     resumed attempt's dependency hash diverge from the persisted one
+ *     (STALE_CHECKPOINT_REJECTED) even when all real inputs are identical.
  */
 export function computeContractSemanticHash(contract: GenerationContract): string {
   const { contractId, createdAt, contractSemanticHash, ...semantic } = contract;
-  // Sort facultyAlignment by facultyName for determinism (SET-LIKE collection)
+  // Sort facultyAlignment by facultyName for determinism (SET-LIKE collection).
+  // responseComponents stay ORDERED (sequence is semantically meaningful) but
+  // each component's verifiedAt is stripped for the reason documented above.
   const normalized = {
     ...semantic,
     facultyAlignment: [...semantic.facultyAlignment].sort((a, b) =>
       a.facultyName.localeCompare(b.facultyName)
     ),
+    responseComponents: semantic.responseComponents.map(({ verifiedAt, ...rest }) => rest),
   };
   const canonical = (item: any): string => {
     if (item === null || typeof item !== "object") return JSON.stringify(item);

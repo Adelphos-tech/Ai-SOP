@@ -703,6 +703,39 @@ describe("Phase 21: Deterministic Retry Infrastructure", () => {
     assert.ok(validity.valid, "Checkpoint should be valid — #006 retry reproduction succeeds");
   });
 
+  // ===== AJ: STALE_CHECKPOINT_REJECTED reproduction =====
+
+  it("AJ. Resume-time verifiedAt drift does not change the semantic hash", () => {
+    // Production bug (run cc9a3393, 2026-12-11): buildGenerationArtifacts
+    // stamps responseComponents[].verifiedAt = new Date().toISOString(), so a
+    // TECHNICAL_STAGE_RETRY resume rebuilt the contract with a fresh stamp →
+    // different semantic hash → different dependenciesHash →
+    // STALE_CHECKPOINT_REJECTED 77ms after resume, before any provider call.
+    const original = buildContract();
+    const resumed: GenerationContract = {
+      ...original,
+      contractId: "GC-resumed-different-id",
+      createdAt: new Date(Date.now() + 60_000).toISOString(),
+      responseComponents: original.responseComponents.map(rc => ({
+        ...rc,
+        verifiedAt: new Date(Date.now() + 60_000).toISOString(),
+      })),
+    };
+    resumed.contractSemanticHash = computeContractSemanticHash(resumed);
+
+    assert.equal(
+      resumed.contractSemanticHash,
+      original.contractSemanticHash,
+      "verifiedAt drift must not change the semantic hash — resume would be rejected as stale"
+    );
+
+    const validity = validateCheckpoint(
+      buildCheckpoint(buildHashes(original), "planner", 1),
+      buildHashes(resumed),
+    );
+    assert.ok(validity.valid, "Checkpoint should validate for the resumed contract");
+  });
+
   // ===== AG-AI: Pipeline Constraints =====
 
   it("AG. No seventh AI stage", () => {
