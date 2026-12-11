@@ -15,12 +15,23 @@
 // pipeline writes a heartbeat every ~8s.
 // ============================================================
 
-import { getActiveRuns, GenerationRun } from "./generation-lifecycle";
+import {
+  getActiveRuns,
+  GenerationRun,
+  MAX_RUN_RECOVERIES,
+  failRun,
+} from "./generation-lifecycle";
+import { releaseDocumentGeneration } from "./application-repository";
 import { isGenerationLive } from "./generation-registry";
 import { generateApplicationDocument } from "./generation-service";
 import { emitEvent } from "../observability/events";
 
 const ORPHAN_GRACE_MS = 15_000;
+
+/** Heartbeat older than this with an exhausted recovery budget = the
+ *  job is dead for good. 15 min comfortably exceeds the stage SLA
+ *  window plus normal recovery latency, so a live run is never reaped. */
+export const STALE_RUN_REAP_MS = 15 * 60 * 1000;
 
 function heartbeatAgeMs(run: GenerationRun): number {
   const hb = run.lastHeartbeatAt || run.generationStartedAt;
@@ -31,6 +42,37 @@ function heartbeatAgeMs(run: GenerationRun): number {
 export function isOrphanedRun(run: GenerationRun): boolean {
   if (isGenerationLive(run.documentId)) return false;
   return heartbeatAgeMs(run) > ORPHAN_GRACE_MS;
+}
+
+/**
+ * A stale run may only be reaped once its recovery budget is spent —
+ * fresh orphans are resumed, never failed. claimRunForResume has no
+ * recovery cap, so without this a run whose resume keeps dying would
+ * loop QUEUED/RECOVERING forever and pin the document at GENERATING.
+ */
+export function shouldReapStaleRun(run: GenerationRun, now = Date.now()): boolean {
+  if (isGenerationLive(run.documentId)) return false;
+  if (run.status !== "RUNNING") return false;
+  if (run.recoveryCount < MAX_RUN_RECOVERIES) return false;
+  const hb = run.lastHeartbeatAt || run.generationStartedAt;
+  if (!hb) return false;
+  return now - new Date(hb).getTime() > STALE_RUN_REAP_MS;
+}
+
+async function reapStaleRun(run: GenerationRun, via: string): Promise<void> {
+  const failed = await failRun(run.id, "GENERATION_INTERRUPTED");
+  if (failed) {
+    await releaseDocumentGeneration(run.documentId, run.id, "FAILED").catch(() => false);
+  }
+  emitEvent(failed ? "generation_run_reaped" : "generation_run_reap_skipped", {
+    generationId: run.id,
+    generationRunId: run.id,
+    documentId: run.documentId,
+    attemptSeq: run.attemptSeq,
+    recoveryCount: run.recoveryCount,
+    stage: run.currentStage,
+    via,
+  }, failed ? "warn" : "error");
 }
 
 function resumeRun(run: GenerationRun, via: "startup_scan" | "status_endpoint"): void {
@@ -84,7 +126,9 @@ export async function recoverInterruptedGenerations(): Promise<void> {
   try {
     const runs = await getActiveRuns();
     for (const run of runs) {
-      if (isOrphanedRun(run)) {
+      if (shouldReapStaleRun(run)) {
+        await reapStaleRun(run, "startup_scan");
+      } else if (isOrphanedRun(run)) {
         resumeRun(run, "startup_scan");
       }
     }
@@ -97,6 +141,10 @@ export async function recoverInterruptedGenerations(): Promise<void> {
 
 /** Endpoint-driven recovery — resume one orphaned run if needed. */
 export function maybeRecoverRun(run: GenerationRun): void {
+  if (shouldReapStaleRun(run)) {
+    reapStaleRun(run, "status_endpoint").catch(() => {});
+    return;
+  }
   if (!isOrphanedRun(run)) return;
   resumeRun(run, "status_endpoint");
 }

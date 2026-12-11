@@ -136,7 +136,10 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
   const activeModel = models.find(m => m.id === mode);
   const modelLabel = (id?: string) => models.find(m => m.id === id)?.label ?? id ?? "";
   const per1k = activeModel?.pricePer1kUsd ?? (mode === "titan" ? pricing.titanPer1k : pricing.balancedPer1k);
-  const estimate = (billableWords / 1000) * per1k;
+  // Ryne's documented billing unit: max(words, ceil(chars/10)) — same
+  // formula planSections uses for its size ceiling.
+  const billableUnits = Math.max(billableWords, Math.ceil(version.content.length / 10));
+  const estimate = (billableUnits / 1000) * per1k;
   const output = edited ?? result?.content ?? "";
   const pairs = useMemo(() => buildPairs(version.content, result, edited), [version.content, result, edited]);
   const diffs = useMemo(() => highlight ? new Map(pairs.map(p => [p.key, wordDiff(p.left, p.right)])) : null, [pairs, highlight]);
@@ -235,7 +238,7 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
       `Humanize the full document with Ryne ${modelLabel(mode)}?\n\n` +
       `Sends saved version v${version.versionNumber}: ${billableWords.toLocaleString()} words` +
       `${plan.sections.some(s => s.kind === "HEADING") ? " (headings are kept unchanged and not sent)" : ""}.\n` +
-      `Estimated cost: ~${fmtUsd(estimate)} for the whole document (documented $${per1k}/1K words — billed by Ryne in prepaid credits).\n` +
+      `Estimated cost: ~${fmtUsd(estimate)} for the whole document (documented $${per1k}/1K words — billed by Ryne in prepaid credits; correction retries may add a small extra charge).\n` +
       `This one action makes ${requests} billable Ryne request${requests === 1 ? "" : "s"} — one per document section, up to 3 at a time.\n\n` +
       `Your document is not changed until you apply and save the rewrite. No AI detection is run.`)) return;
     const opKey = `${version.id}:${mode}`;

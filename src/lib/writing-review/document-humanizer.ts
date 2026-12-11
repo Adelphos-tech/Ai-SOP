@@ -11,9 +11,9 @@
 
 import { createHash } from "crypto";
 import { paidCallsEnabled } from "./detection";
-import { callRyneHumanizer, type RewriteMode } from "./rewrite";
+import { callRyneHumanizer, FATAL_HUMANIZER_CODES, type RewriteMode } from "./rewrite";
 import {
-  canonicalUnitsKey, getOperation, markUnknown, refundSpend, reserveSpend, settleSpend,
+  canonicalUnitsKey, getOperation, markUnknown, priceSpec, refundSpend, reserveSpend, settleSpend,
   type OperationRecord,
 } from "./spend-ledger";
 import {
@@ -192,6 +192,15 @@ export async function runDocumentHumanize(opts: DocumentHumanizeOptions): Promis
     let cursor = 0;
     const corruptionWarnings: CorruptionWarning[] = [];
     let retryBillableWords = 0;
+    let billedWords = 0;
+    let billedSections = 0;
+    // Fatal key/quota/plan rejections apply to every section — abort
+    // all sibling calls the moment one lands so no further billable
+    // work is dispatched. Outer cancels propagate through too.
+    const internalAc = new AbortController();
+    const onOuterAbort = () => internalAc.abort();
+    opts.signal?.addEventListener("abort", onOuterAbort);
+    const callSignal = internalAc.signal;
     // One extra paid attempt for a corrupted section, booked as its own
     // ledger operation so budget caps and spend records include it. If it
     // cannot be booked or fails, the first rewrite stays and is flagged.
@@ -204,7 +213,7 @@ export async function runDocumentHumanize(opts: DocumentHumanizeOptions): Promis
       }).catch(() => null);
       if (reservation?.kind !== "RESERVED") return null;
       const ev = reservation.events[0];
-      const call = await callRyneHumanizer({ text: s.text, mode, key, signal: opts.signal, fetcher: opts.fetcher, timeoutMs: SECTION_TIMEOUT_MS });
+      const call = await callRyneHumanizer({ text: s.text, mode, key, signal: callSignal, fetcher: opts.fetcher, timeoutMs: SECTION_TIMEOUT_MS });
       if (!call.ok) { await markUnknown(ev.id, `RETRY_${call.code}`).catch(() => {}); return null; }
       if (!(await settleSpend(ev.id, { outcome: "OK_RETRY" }).catch(() => false))) await markUnknown(ev.id, "SETTLEMENT_FAILED").catch(() => {});
       retryBillableWords += s.words;
@@ -213,12 +222,18 @@ export async function runDocumentHumanize(opts: DocumentHumanizeOptions): Promis
     const worker = async () => {
       while (!failure && cursor < body.length) {
         const s = body[cursor++];
-        let call = await callRyneHumanizer({ text: s.text, mode, key, signal: opts.signal, fetcher: opts.fetcher, timeoutMs: SECTION_TIMEOUT_MS });
-        if (!call.ok) { failure ??= call; return; }
+        let call = await callRyneHumanizer({ text: s.text, mode, key, signal: callSignal, fetcher: opts.fetcher, timeoutMs: SECTION_TIMEOUT_MS });
+        if (!call.ok) {
+          failure ??= call;
+          if (FATAL_HUMANIZER_CODES.has(call.code)) internalAc.abort();
+          return;
+        }
+        billedWords += s.words;
+        billedSections += 1;
         // At most one retry per section; keep whichever attempt has fewer problems.
         let issues = sectionIssues(s, call.content);
         let retried = false;
-        if (issues.length && !opts.signal?.aborted) {
+        if (issues.length && !callSignal.aborted) {
           const again = await retryOnce(s);
           if (again) {
             retried = true;
@@ -233,16 +248,41 @@ export async function runDocumentHumanize(opts: DocumentHumanizeOptions): Promis
     };
     await Promise.all(Array.from({ length: Math.min(SECTION_CONCURRENCY, body.length) }, worker));
 
+    opts.signal?.removeEventListener("abort", onOuterAbort);
+
     if (failure) {
       const f = failure as { code: string; message: string; retryable: boolean };
-      // Any section may already have been billed — keep the reservation
-      // as UNKNOWN for reconciliation, never silently released.
-      await markUnknown(event.id, body.length > 1 ? `PARTIAL_${f.code}` : f.code).catch(() => {});
+      const billedTotal = billedWords + retryBillableWords;
+      const price = priceSpec(mode);
+      const billedUsd = billedTotal > 0 && price?.unit === "WORD" && price.unitPriceUsd != null
+        ? billedTotal * price.unitPriceUsd
+        : null;
+      if (billedUsd != null) {
+        // Succeeded sections provably consumed credit — settle at the
+        // accurate partial amount instead of parking the whole
+        // reservation as UNKNOWN.
+        const settled = await settleSpend(event.id, {
+          outcome: `PARTIAL_${f.code}`,
+          providerCostUsd: billedUsd,
+        }).catch(() => false);
+        if (!settled) await markUnknown(event.id, `PARTIAL_${f.code}`).catch(() => {});
+      } else if (billedTotal === 0 && FATAL_HUMANIZER_CODES.has(f.code)) {
+        // Explicit pre-processing refusal with zero billed sections —
+        // provably unbilled, release the reservation.
+        if (!(await refundSpend(event.id, "PROVIDER_REJECTED").catch(() => false))) {
+          await markUnknown(event.id, f.code).catch(() => {});
+        }
+      } else {
+        // Mixed/uncertain billing — keep as UNKNOWN for reconciliation.
+        await markUnknown(event.id, body.length > 1 ? `PARTIAL_${f.code}` : f.code).catch(() => {});
+      }
       if (f.code === "CANCELLED") return { kind: "CANCELLED" };
       return {
         kind: "ERROR", retryable: f.retryable,
         message: body.length > 1
-          ? `${f.message} The document was not humanized; earlier sections may still have been billed by Ryne.`
+          ? billedTotal > 0
+            ? `${f.message} Stopped at section ${Math.min(cursor, body.length)} of ${body.length} — ${billedSections} earlier section${billedSections === 1 ? " was" : "s were"} billed; the document was not humanized.`
+            : f.message
           : f.message,
       };
     }

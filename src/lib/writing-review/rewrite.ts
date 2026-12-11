@@ -246,6 +246,57 @@ export type HumanizerCall =
   | { ok: true; content: string; aiScore?: number; aiScoreUnavailable: boolean }
   | { ok: false; code: string; message: string; retryable: boolean };
 
+/** Failure codes that mean "stop everything" — a key/quota rejection
+ *  applies to every section, so the caller aborts sibling calls and
+ *  never corrupt-retries. */
+export const FATAL_HUMANIZER_CODES = new Set([
+  "AUTH_ERROR", "INSUFFICIENT_CREDITS", "UPGRADE_REQUIRED",
+]);
+
+/**
+ * Map a Ryne HTTP rejection to a stable code + plain-language message.
+ * The provider body carries error_msg/code fields that distinguish
+ * "no prepaid API coins" (403) from "plan tier too low" (403
+ * REQUIRES_UPGRADE) from a bad key (401). A pre-processing 4xx refusal
+ * is provably unbilled — retryable stays false either way, since a
+ * repeat request would also be billable once coins exist.
+ */
+export function classifyRyneHttpError(status: number, body: any): { code: string; message: string; retryable: boolean } {
+  const detail = [body?.error_msg, body?.code, body?.status, body?.message]
+    .filter((s) => typeof s === "string" && s).join(" ");
+  if (status === 401 || /unauthor|invalid.*(key|token|user)|bad.*key/i.test(detail)) {
+    return {
+      code: "AUTH_ERROR",
+      message: "Ryne rejected the API key. Check the Ryne API configuration.",
+      retryable: false,
+    };
+  }
+  if (status === 403 || detail) {
+    if (/coin|credit|balance|insufficient|top.?up|recharge/i.test(detail)) {
+      return {
+        code: "INSUFFICIENT_CREDITS",
+        message: "Insufficient Ryne prepaid API credits (separate from Ryne web plan coins). Top up API credits in Ryne's API dashboard.",
+        retryable: false,
+      };
+    }
+    if (/upgrade|plan|tier|subscription|REQUIRES_UPGRADE/i.test(detail)) {
+      return {
+        code: "UPGRADE_REQUIRED",
+        message: "This humanizer model requires a higher Ryne API plan tier. Pick a different model or upgrade the Ryne API plan.",
+        retryable: false,
+      };
+    }
+  }
+  if (status === 200 || status === 0) {
+    return { code: "PROVIDER_ERROR", message: sanitizeMessage(`Ryne rejected the request${detail ? ` — ${detail.slice(0, 300)}` : ""}`), retryable: false };
+  }
+  return {
+    code: "PROVIDER_ERROR",
+    message: sanitizeMessage(`Ryne returned HTTP ${status}${detail ? ` — ${detail.slice(0, 300)}` : ""}`),
+    retryable: status >= 500 || status === 429,
+  };
+}
+
 /**
  * One documented POST /api/humanizer/models/supernova call. Never
  * retries (a repeat may be billable). Errors are sanitized; an empty
@@ -279,13 +330,7 @@ export async function callRyneHumanizer(opts: {
     });
     const data = await res.json().catch(() => null);
     if (!res.ok || data?.error === true) {
-      const detail = data?.error_msg ?? data?.code ?? data?.status;
-      return {
-        ok: false,
-        code: "PROVIDER_ERROR",
-        message: sanitizeMessage(`Ryne returned HTTP ${res.status}${detail ? ` — ${detail}` : ""}`),
-        retryable: res.status >= 500 || res.status === 429,
-      };
+      return { ok: false, ...classifyRyneHttpError(res.status || 0, data) };
     }
     const content = typeof data?.content === "string" ? data.content.trim() : "";
     if (!content) return { ok: false, code: "EMPTY_RESPONSE", message: "Ryne returned an empty rewrite.", retryable: true };

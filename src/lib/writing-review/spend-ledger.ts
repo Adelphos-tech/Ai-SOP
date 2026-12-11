@@ -208,7 +208,10 @@ export async function getOperation(operationId: string): Promise<OperationRecord
 
 /** Only these proofs may release a reservation as REFUNDED — cases
  *  where the request provably never reached the provider. */
-export const REFUNDABLE_OUTCOMES = ["NOT_DISPATCHED", "CANCELLED_PRE_SEND", "DEDUP_FOLLOWER"] as const;
+// PROVIDER_REJECTED = an explicit pre-processing refusal (e.g. HTTP
+// 401/403 key/quota/plan rejection) — the provider never did billable
+// work, so the reservation is provably releasable.
+export const REFUNDABLE_OUTCOMES = ["NOT_DISPATCHED", "CANCELLED_PRE_SEND", "DEDUP_FOLLOWER", "PROVIDER_REJECTED"] as const;
 export type RefundableOutcome = typeof REFUNDABLE_OUTCOMES[number];
 
 // ---------- estimation ----------

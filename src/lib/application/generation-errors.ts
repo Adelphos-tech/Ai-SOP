@@ -74,6 +74,17 @@ const RULES: Rule[] = [
     },
   },
   {
+    match: /^GENERATION_INTERRUPTED/,
+    out: {
+      code: "GENERATION_INTERRUPTED",
+      class: "TECHNICAL_RECOVERABLE",
+      action: "retry",
+      userMessage: "Generation appears to have been interrupted — for example by a restart or a timeout. Your completed steps are saved — click Try Again to run it again.",
+      recoverable: true,
+      resumable: false,
+    },
+  },
+  {
     match: /^GENERATION_TIME_LIMIT/,
     out: {
       code: "GENERATION_TIME_LIMIT",
