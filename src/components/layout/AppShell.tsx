@@ -55,8 +55,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const pathname = usePathname();
 
-  // Bare layout for the public sign-in screen — no workspace chrome.
-  if (pathname === "/login") {
+  // Bare layout for the public sign-in screen and the student intake
+  // questionnaire — no workspace chrome on either.
+  if (pathname === "/login" || pathname?.startsWith("/intake/")) {
     return <main className="min-h-screen bg-dvivid-page-bg">{children}</main>;
   }
 

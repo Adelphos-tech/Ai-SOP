@@ -3,21 +3,40 @@
 // ============================================================
 // /profiler/[id] — Profile Review & Question Builder
 // Tab 1: Editable Profile · Tab 2: AI Profile Brief ·
-// Tab 3: Student Questions (ready for Phase 2 link)
+// Tab 3: Student Questions & Answers · Tab 4: Calibrated SOP
 // ============================================================
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
 import {
   PageContainer, PrimaryButton, SecondaryButton, LoadingRows, ErrorState,
 } from "@/components/ui";
-import { MANUAL_OVERRIDE_VALUES, type ManualOverride } from "@/lib/profiler/ielts-calibration";
+import { MANUAL_OVERRIDE_VALUES, calibrationDisplayBasis, type ManualOverride } from "@/lib/profiler/ielts-calibration";
 
 const TIER_LABEL: Record<string, string> = {
   BAND_5_5_6_0: "Band 5.5–6.0", BAND_6_5: "Band 6.5",
   BAND_7_0_7_5: "Band 7.0–7.5", BAND_8_0_PLUS: "Band 8.0+",
 };
-type Tab = "profile" | "brief" | "questions";
+type Tab = "profile" | "brief" | "questions" | "sop";
+
+const INTAKE_STATUS_LABEL: Record<string, string> = {
+  DRAFT: "Draft", AWAITING_STUDENT: "Waiting for Student",
+  SUBMITTED: "Submitted", SOP_READY: "SOP Ready", REVOKED: "Revoked",
+};
+const INTAKE_STATUS_TONE: Record<string, string> = {
+  DRAFT: "bg-dvivid-surface-alt text-dvivid-text-secondary",
+  AWAITING_STUDENT: "bg-dvivid-warning-light text-dvivid-warning",
+  SUBMITTED: "bg-dvivid-primary-light text-dvivid-primary",
+  SOP_READY: "bg-dvivid-success-light text-dvivid-success",
+  REVOKED: "bg-dvivid-error-light/60 text-dvivid-error",
+};
+
+const WORD_LIMITS = [600, 800, 900, 1000, 1200];
+const HUMANIZER_HANDOFF_KEY = "profiler_sop_draft";
+
+function fmtElapsed(totalSec: number): string {
+  return `${Math.floor(totalSec / 60)}:${String(totalSec % 60).padStart(2, "0")}`;
+}
 
 const fmt = (v: any) => (v == null || v === "" ? "—" : String(v));
 const joinMeta = (...parts: (any)[]) => parts.filter(Boolean).join(" · ");
@@ -70,9 +89,10 @@ function CalibrationPill({ cal, onOverride }: { cal: any; onOverride: (v: Manual
   return (
     <div className="flex items-center gap-2 flex-wrap">
       <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-dvivid-primary-light text-dvivid-primary text-xs font-medium"
-        title={cal?.basis ?? ""}>
+        title={calibrationDisplayBasis(cal)}>
         IELTS Calibration: {TIER_LABEL[cal?.tier] ?? "—"}
-        {cal?.estimated && <span className="text-dvivid-text-muted">(est.)</span>}
+        {cal?.estimated && cal?.subScores && <span className="text-dvivid-text-muted">(est.)</span>}
+        {!cal?.subScores && cal?.manualOverride === "Auto" && <span className="text-dvivid-text-muted">· no test</span>}
       </span>
       {bands && <span className="text-[11px] text-dvivid-text-secondary">{s?.test}: {bands}</span>}
       {cal?.gapNote && <span className="text-[11px] text-dvivid-warning" title={cal.gapNote}>⚠ writing gap</span>}
@@ -116,6 +136,25 @@ export default function ProfilerDetailPage() {
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState("");
   const [newQ, setNewQ] = useState("");
+
+  // ---- Phase 2: shareable link ----
+  const [shareOpen, setShareOpen] = useState(false);
+  const [shareBusy, setShareBusy] = useState(false);
+  const [linkCopied, setLinkCopied] = useState(false);
+  const [shareError, setShareError] = useState("");
+
+  // ---- Phase 2: calibrated SOP ----
+  const [sopDraft, setSopDraft] = useState<string | null>(null);
+  const [sopDirty, setSopDirty] = useState(false);
+  const [sopSaving, setSopSaving] = useState(false);
+  const [generating, setGenerating] = useState(false);
+  const [genElapsed, setGenElapsed] = useState(0);
+  const [genError, setGenError] = useState("");
+  const [wordLimit, setWordLimit] = useState(900);
+  const [customInstructions, setCustomInstructions] = useState("");
+  const [includeAnswers, setIncludeAnswers] = useState(true);
+  const [sopCopied, setSopCopied] = useState(false);
+  const genTimer = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true); setLoadError("");
@@ -179,6 +218,125 @@ export default function ProfilerDetailPage() {
     finally { setSaving(false); }
   }
 
+  // ---------- Phase 2 handlers ----------
+
+  const answersByQid = useMemo(() => {
+    const m = new Map<string, string>();
+    (Array.isArray(rec?.answers) ? rec.answers : []).forEach((a: any) => {
+      if (a?.questionId && typeof a?.answer === "string") m.set(a.questionId, a.answer);
+    });
+    return m;
+  }, [rec]);
+
+  const intakeLive = rec?.status === "AWAITING_STUDENT" && rec?.intakeToken
+    && rec?.intakeExpiresAt && new Date(rec.intakeExpiresAt).getTime() > Date.now();
+
+  async function callIntake(method: "POST" | "PATCH", body?: any) {
+    setShareBusy(true); setShareError("");
+    try {
+      const res = await fetch(`/api/profiler/profiles/${id}/intake`, {
+        method, headers: { "Content-Type": "application/json" },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Request failed.");
+      // Refresh the record so status/token/expiry stay in sync everywhere.
+      await load();
+      return data;
+    } catch (e: any) {
+      setShareError(e?.message ?? "Request failed.");
+      return null;
+    } finally { setShareBusy(false); }
+  }
+
+  const openShare = () => { setShareOpen(true); setShareError(""); };
+  const generateLink = (regenerate = false) => callIntake("POST", regenerate ? { regenerate: true } : undefined);
+  const lifecycle = (action: "REOPEN" | "REVOKE" | "REGENERATE") => callIntake("PATCH", { action });
+
+  const shareUrl = rec?.intakeToken ? `${window.location.origin}/intake/${rec.intakeToken}` : null;
+  const whatsappUrl = shareUrl
+    ? `https://wa.me/?text=${encodeURIComponent(
+        `Hi ${rec.candidateName?.split(" ")[0] ?? ""}! This is your D-Vivid counselor. Please answer these short questions for your Statement of Purpose — it takes about 10 minutes and your answers save automatically: ${shareUrl}`,
+      )}`
+    : null;
+  const copyLink = async () => {
+    if (!shareUrl) return;
+    try { await navigator.clipboard.writeText(shareUrl); setLinkCopied(true); setTimeout(() => setLinkCopied(false), 2000); } catch { /* clipboard denied */ }
+  };
+
+  async function generateSopDraft() {
+    setGenError(""); setGenerating(true); setGenElapsed(0);
+    genTimer.current = setInterval(() => setGenElapsed(s => s + 1), 1000);
+    try {
+      const res = await fetch(`/api/profiler/profiles/${id}/generate-sop`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          wordLimit,
+          customInstructions: customInstructions.trim() || undefined,
+          includeStudentAnswers: includeAnswers,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Generation failed. Please try again.");
+      setSopDraft(data.sopText); setSopDirty(false);
+      setRec((r: any) => ({ ...r, sopText: data.sopText, sopMeta: data.sopMeta, status: data.status }));
+    } catch (e: any) {
+      setGenError(e?.message ?? "Generation failed. Please try again.");
+    } finally {
+      if (genTimer.current) { clearInterval(genTimer.current); genTimer.current = null; }
+      setGenerating(false);
+    }
+  }
+  useEffect(() => () => { if (genTimer.current) clearInterval(genTimer.current); }, []);
+
+  async function saveSop() {
+    const text = sopDraft ?? rec?.sopText ?? "";
+    setSopSaving(true); setNotice("");
+    try {
+      const res = await fetch(`/api/profiler/profiles/${id}`, {
+        method: "PATCH", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sopText: text }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Failed to save the SOP draft.");
+      setRec(data.profile); setSopDirty(false); setNotice("SOP draft saved.");
+      setTimeout(() => setNotice(""), 2500);
+    } catch (e: any) { setNotice(e?.message ?? "Failed to save the SOP draft."); }
+    finally { setSopSaving(false); }
+  }
+
+  const copySop = async () => {
+    const text = sopDraft ?? rec?.sopText ?? "";
+    if (!text) return;
+    try { await navigator.clipboard.writeText(text); setSopCopied(true); setTimeout(() => setSopCopied(false), 2000); } catch { /* denied */ }
+  };
+
+  async function exportSop(format: "docx" | "pdf") {
+    const text = sopDraft ?? rec?.sopText ?? "";
+    if (!text) return;
+    const res = await fetch("/api/standalone-studio/export", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ content: text, title: `SOP — ${rec.candidateName}`, format }),
+    });
+    if (!res.ok) { setNotice("Export failed — try again."); return; }
+    const blob = await res.blob();
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `SOP_${(rec.candidateName ?? "draft").replace(/[^a-z0-9]+/gi, "_")}.${format}`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  }
+
+  const sendToHumanizer = () => {
+    const text = sopDraft ?? rec?.sopText ?? "";
+    if (!text) return;
+    try { sessionStorage.setItem(HUMANIZER_HANDOFF_KEY, text); } catch { /* storage full */ }
+    router.push("/humanizer");
+  };
+
+  const sopReport = rec?.sopMeta?.calibrationReport ?? null;
+  const sopTextValue = sopDraft ?? rec?.sopText ?? "";
+
   const sections = useMemo(() => ([
     { key: "education", title: "Education", fields: ["degree", "institution", "field", "startYear", "endYear", "score"], labels: ["Degree", "Institution", "Field", "Start", "End", "Score"], blank: { degree: "", institution: "", field: "", startYear: "", endYear: "", score: "" } },
     { key: "workExperience", title: "Work Experience", fields: ["title", "organization", "startDate", "endDate", "description"], labels: ["Title", "Organization", "Start", "End", "Description"], blank: { title: "", organization: "", startDate: "", endDate: "", description: "" } },
@@ -202,6 +360,11 @@ export default function ProfilerDetailPage() {
         <div className="flex-1" />
         <CalibrationPill cal={rec.englishCalibration}
           onOverride={v => setP(r => { r.englishCalibration = { ...r.englishCalibration, manualOverride: v }; return r; })} />
+        <span title={!questions.length ? "Add at least one question first" : "Share the questionnaire link with the student"}>
+          <SecondaryButton onClick={openShare} disabled={!questions.length}>
+            Send Shareable Link
+          </SecondaryButton>
+        </span>
         <PrimaryButton onClick={save} disabled={!dirty || saving}>
           {saving ? "Saving…" : dirty ? "Save Changes ●" : "Save Changes"}
         </PrimaryButton>
@@ -210,7 +373,7 @@ export default function ProfilerDetailPage() {
 
       {/* ---- tabs ---- */}
       <div className="flex gap-1 border-b border-dvivid-border-light mb-5">
-        {([["profile", "Editable Profile"], ["brief", "AI Profile Brief"], ["questions", `Student Questions (${questions.length})`]] as [Tab, string][]).map(([t, label]) => (
+        {([["profile", "Editable Profile"], ["brief", "AI Profile Brief"], ["questions", `Questions & Answers (${questions.length})`], ["sop", "Calibrated SOP"]] as [Tab, string][]).map(([t, label]) => (
           <button key={t} onClick={() => setTab(t)}
             className={`px-4 py-2 text-sm font-medium border-b-2 -mb-px transition-colors ${tab === t ? "border-dvivid-primary text-dvivid-primary" : "border-transparent text-dvivid-text-secondary hover:text-dvivid-primary"}`}>
             {label}
@@ -356,8 +519,20 @@ export default function ProfilerDetailPage() {
       {/* ================= TAB 3: Questions ================= */}
       {tab === "questions" && (
         <div className="space-y-3 max-w-3xl">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className={`inline-flex px-2.5 py-1 rounded-full text-[11px] font-medium ${INTAKE_STATUS_TONE[rec.status] ?? INTAKE_STATUS_TONE.DRAFT}`}>
+              {INTAKE_STATUS_LABEL[rec.status] ?? rec.status}
+              {(rec.status === "SUBMITTED" || rec.status === "SOP_READY") && rec.submittedAt && ` on ${new Date(rec.submittedAt).toLocaleDateString()}`}
+            </span>
+            {intakeLive && rec.intakeExpiresAt && (
+              <span className="text-[11px] text-dvivid-text-muted">link valid until {new Date(rec.intakeExpiresAt).toLocaleDateString()}</span>
+            )}
+            {(rec.status === "SUBMITTED" || rec.status === "SOP_READY") && (
+              <SecondaryButton onClick={() => lifecycle("REOPEN")} disabled={shareBusy}>Reopen for Student</SecondaryButton>
+            )}
+          </div>
           <p className="text-xs text-dvivid-text-muted">
-            These questions will be sent to the student via a shareable link in Phase 2. Edit, reorder or add your own.
+            These questions go to the student via the shareable link. Their answers appear under each question once submitted.
           </p>
           {questions.map((q: any, i: number) => (
             <div key={q.id} className="flex items-start gap-2 bg-white border border-dvivid-border rounded-card p-3.5">
@@ -381,6 +556,12 @@ export default function ProfilerDetailPage() {
                     Required
                   </label>
                 </div>
+                {answersByQid.has(q.id) && (
+                  <div className="mt-1.5 border-l-2 border-dvivid-primary/40 bg-dvivid-primary-light/20 rounded-r px-3 py-2">
+                    <p className="text-[10px] font-semibold uppercase tracking-wide text-dvivid-primary mb-0.5">Student's answer</p>
+                    <p className="text-sm text-dvivid-text-secondary whitespace-pre-wrap">{answersByQid.get(q.id)}</p>
+                  </div>
+                )}
               </div>
               <button type="button" onClick={() => setP(r => { r.questions = r.questions.filter((_: any, j: number) => j !== i); return r; })}
                 className="text-xs text-dvivid-error hover:underline pt-1">Delete</button>
@@ -397,9 +578,151 @@ export default function ProfilerDetailPage() {
             }}>+ Add Custom Question</SecondaryButton>
           </div>
 
+          {/* answers whose question was later removed stay visible */}
+          {[...answersByQid.entries()].filter(([qid]) => !questions.some((q: any) => q.id === qid)).length > 0 && (
+            <div className="border border-dvivid-border rounded-card p-3.5 bg-dvivid-surface-alt/50">
+              <p className="text-xs font-semibold text-dvivid-text-muted mb-2">Answers to removed questions</p>
+              {[...answersByQid.entries()].filter(([qid]) => !questions.some((q: any) => q.id === qid)).map(([qid, ans]) => (
+                <p key={qid} className="text-sm text-dvivid-text-secondary whitespace-pre-wrap mb-2">{ans}</p>
+              ))}
+            </div>
+          )}
+
           <div className="pt-4 border-t border-dvivid-border-light flex items-center justify-between">
-            <p className="text-xs text-dvivid-text-muted">Questions are saved on this profile and ready for the student intake link.</p>
-            <span title="Available in Phase 2"><SecondaryButton disabled>Send Shareable Link (Phase 2)</SecondaryButton></span>
+            <p className="text-xs text-dvivid-text-muted">
+              {dirty ? "Save changes before sharing — the link sends the saved questions." : "Questions are saved on this profile and ready for the student intake link."}
+            </p>
+            <SecondaryButton onClick={openShare} disabled={!questions.length || dirty}>Send Shareable Link</SecondaryButton>
+          </div>
+        </div>
+      )}
+
+      {/* ================= TAB 4: Calibrated SOP ================= */}
+      {tab === "sop" && (
+        <div className="space-y-4 max-w-4xl">
+          <div className="bg-white border border-dvivid-border rounded-card p-4 sm:p-5">
+            <div className="flex flex-wrap items-center gap-3">
+              <label className="text-xs text-dvivid-text-secondary">
+                Word limit{" "}
+                <select value={wordLimit} onChange={e => setWordLimit(Number(e.target.value))} disabled={generating}
+                  className="ml-1 px-2 py-1 border border-dvivid-border rounded text-sm focus:outline-none">
+                  {WORD_LIMITS.map(w => <option key={w} value={w}>{w}</option>)}
+                </select>
+              </label>
+              <label className="flex items-center gap-1.5 text-xs text-dvivid-text-secondary">
+                <input type="checkbox" checked={includeAnswers} onChange={e => setIncludeAnswers(e.target.checked)} disabled={generating || !rec.answers?.length} />
+                Include submitted student answers{rec.answers?.length ? ` (${rec.answers.length})` : " (none yet)"}
+              </label>
+              <span className="inline-flex px-2.5 py-1 rounded-full bg-dvivid-primary-light text-dvivid-primary text-[11px] font-medium" title={calibrationDisplayBasis(rec.englishCalibration)}>
+                Writing at {TIER_LABEL[rec.englishCalibration?.tier] ?? "—"}
+              </span>
+            </div>
+            <textarea value={customInstructions} onChange={e => setCustomInstructions(e.target.value)} rows={2}
+              placeholder="Counselor instructions (optional) — e.g. emphasize the internship at TCS, keep the career-goal paragraph short"
+              disabled={generating}
+              className="mt-3 w-full px-3 py-2 border border-dvivid-border rounded-input text-sm focus:outline-none focus:shadow-focus disabled:opacity-60" />
+            <div className="mt-3 flex items-center gap-3">
+              <PrimaryButton onClick={generateSopDraft} disabled={generating}>
+                {generating ? `Generating… ${fmtElapsed(genElapsed)}` : rec.sopText || sopDraft ? "Regenerate IELTS-Calibrated SOP" : "Generate IELTS-Calibrated SOP"}
+              </PrimaryButton>
+              {generating && <span className="text-xs text-dvivid-text-muted">Drafting at the calibrated register — typically 30–90s.</span>}
+            </div>
+            {genError && <p className="mt-3 text-sm text-dvivid-error" role="alert">{genError}</p>}
+          </div>
+
+          {(sopTextValue || rec.sopText != null) && (
+            <>
+              <textarea value={sopTextValue} rows={18}
+                onChange={e => { setSopDraft(e.target.value); setSopDirty(true); }}
+                className="w-full px-4 py-3 border border-dvivid-border rounded-card text-sm leading-relaxed focus:outline-none focus:shadow-focus font-[inherit]"
+                aria-label="SOP draft" />
+              <div className="flex flex-wrap items-center gap-2">
+                <PrimaryButton onClick={saveSop} disabled={sopSaving || !sopDirty}>{sopSaving ? "Saving…" : "Save Draft"}</PrimaryButton>
+                <SecondaryButton onClick={copySop}>{sopCopied ? "Copied ✓" : "Copy SOP"}</SecondaryButton>
+                <SecondaryButton onClick={() => exportSop("docx")}>Export DOCX</SecondaryButton>
+                <SecondaryButton onClick={() => exportSop("pdf")}>Export PDF</SecondaryButton>
+                <SecondaryButton onClick={sendToHumanizer}>Send to Humanizer &amp; AI Check</SecondaryButton>
+              </div>
+
+              {sopReport && (
+                <div className={`border rounded-card p-4 ${sopReport.aligned ? "border-dvivid-success/40 bg-dvivid-success-light/30" : "border-dvivid-warning/40 bg-dvivid-warning-light/30"}`}>
+                  <p className="text-xs font-semibold uppercase tracking-wide mb-2 text-dvivid-text-secondary">Language Level Match</p>
+                  <div className="flex flex-wrap gap-x-6 gap-y-1 text-sm text-dvivid-text-secondary">
+                    <span>Target: <b>{TIER_LABEL[rec.englishCalibration?.tier] ?? "—"}</b></span>
+                    <span>Words: <b>{sopReport.wordCount}</b>{rec.sopMeta?.wordLimit ? ` / ${rec.sopMeta.wordLimit}` : ""}</span>
+                    <span>Avg sentence: <b>{sopReport.avgSentenceLength} words</b>{sopReport.targetAvgSentenceRange ? ` (target ${sopReport.targetAvgSentenceRange[0]}–${sopReport.targetAvgSentenceRange[1]})` : ""}</span>
+                    {sopReport.bannedWordHits?.length > 0 && <span className="text-dvivid-warning">Ornate words: {sopReport.bannedWordHits.join(", ")}</span>}
+                  </div>
+                  <ul className="mt-2 space-y-0.5">
+                    {(sopReport.notes ?? []).map((n: string, i: number) => (
+                      <li key={i} className="text-xs text-dvivid-text-secondary">• {n}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </>
+          )}
+
+          {!sopTextValue && rec.sopText == null && !generating && (
+            <p className="text-xs text-dvivid-text-muted">No SOP draft yet — choose a word limit and generate. The draft is grounded only in the verified profile and the student's answers.</p>
+          )}
+        </div>
+      )}
+
+      {/* ================= Share Student Questionnaire ================= */}
+      {shareOpen && (
+        <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/30 px-4" role="dialog" aria-modal="true" aria-label="Share student questionnaire">
+          <div className="w-full max-w-lg bg-white border border-dvivid-border rounded-card shadow-card p-5">
+            <div className="flex items-start justify-between mb-3">
+              <div>
+                <h3 className="text-base font-semibold text-dvivid-text-primary">Share Student Questionnaire</h3>
+                <p className="text-xs text-dvivid-text-muted mt-0.5">Send {rec.candidateName} the link — they answer {questions.length} question{questions.length === 1 ? "" : "s"}, no login needed.</p>
+              </div>
+              <button onClick={() => setShareOpen(false)} className="text-dvivid-text-muted hover:text-dvivid-text-primary text-lg leading-none" aria-label="Close">×</button>
+            </div>
+
+            {shareError && <p className="mb-3 text-sm text-dvivid-error" role="alert">{shareError}</p>}
+
+            {rec.intakeToken && rec.status !== "DRAFT" && rec.status !== "REVOKED" ? (
+              <>
+                <div className="flex items-center gap-2 border border-dvivid-border rounded-input px-3 py-2 bg-dvivid-surface-alt/60">
+                  <span className="flex-1 truncate text-xs text-dvivid-text-secondary font-mono">{shareUrl}</span>
+                  <SecondaryButton onClick={copyLink}>{linkCopied ? "Copied ✓" : "Copy Link"}</SecondaryButton>
+                </div>
+                <p className="mt-2 text-[11px] text-dvivid-text-muted">
+                  {rec.status === "AWAITING_STUDENT" && rec.intakeExpiresAt
+                    ? `Active · expires ${new Date(rec.intakeExpiresAt).toLocaleDateString()}`
+                    : `${INTAKE_STATUS_LABEL[rec.status] ?? rec.status}${rec.submittedAt ? ` · submitted ${new Date(rec.submittedAt).toLocaleDateString()}` : ""}`}
+                </p>
+                <div className="mt-4 flex flex-wrap gap-2">
+                  <a href={whatsappUrl ?? "#"} target="_blank" rel="noopener noreferrer"
+                    className="inline-flex items-center px-4 py-2 rounded-button bg-dvivid-success text-white text-sm font-medium hover:opacity-90">
+                    Share on WhatsApp
+                  </a>
+                  {(rec.status === "SUBMITTED" || rec.status === "SOP_READY") && (
+                    <SecondaryButton onClick={() => lifecycle("REOPEN")} disabled={shareBusy}>Reopen (+7 days, keeps answers)</SecondaryButton>
+                  )}
+                  <SecondaryButton onClick={() => lifecycle("REVOKE")} disabled={shareBusy}>Revoke Link</SecondaryButton>
+                  <SecondaryButton onClick={() => generateLink(true)} disabled={shareBusy}>New Link</SecondaryButton>
+                </div>
+              </>
+            ) : (
+              <>
+                <p className="text-sm text-dvivid-text-secondary mb-4">
+                  {rec.status === "REVOKED"
+                    ? "The previous link was revoked. Generate a fresh link to share again."
+                    : "No link yet — generate one and share it by WhatsApp, email or SMS."}
+                </p>
+                <div className="flex gap-2">
+                  <PrimaryButton onClick={() => generateLink(false)} disabled={shareBusy}>
+                    {shareBusy ? "Working…" : "Generate Link"}
+                  </PrimaryButton>
+                  {rec.status === "REVOKED" && (
+                    <SecondaryButton onClick={() => lifecycle("REGENERATE")} disabled={shareBusy}>Regenerate</SecondaryButton>
+                  )}
+                </div>
+              </>
+            )}
           </div>
         </div>
       )}

@@ -194,6 +194,10 @@ async function exec(sql, params = []) {
     const row = store.profilerProfiles?.[params[0]];
     return [row ? [row] : []];
   }
+  if (/^SELECT \* FROM profiler_profiles WHERE intake_token = \?$/.test(s)) {
+    const row = Object.values(store.profilerProfiles ?? {}).find(r => r.intake_token === params[0]);
+    return [row ? [row] : []];
+  }
   if (/^SELECT .*FROM profiler_profiles/.test(s)) {
     const rows = Object.values(store.profilerProfiles ?? {})
       .filter(r => params[0] === "%%" || String(r.candidate_name ?? "").toLowerCase().includes(params[0].replace(/%/g, "").toLowerCase()))

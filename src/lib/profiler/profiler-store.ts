@@ -222,6 +222,53 @@ export async function updateProfilerProfile(
   return (result as any).affectedRows === 1;
 }
 
+/** Phase 2 — public intake lookup by shareable token. */
+export async function getProfileByIntakeToken(token: string): Promise<ProfilerRecord | null> {
+  await ensureProfilerTable();
+  const pool = getDbPool();
+  const [rows] = await pool.execute(
+    `SELECT * FROM profiler_profiles WHERE intake_token = ?`,
+    [token],
+  );
+  const row = (rows as any[])[0];
+  return row ? rowToRecord(row) : null;
+}
+
+export type IntakeStatus = "AWAITING_STUDENT" | "SUBMITTED" | "SOP_READY" | "REVOKED";
+
+/** Phase 2 — update intake link lifecycle, answers and generated SOP fields. */
+export async function updateProfilerIntake(
+  id: string,
+  patch: {
+    intakeToken?: string | null;
+    intakeExpiresAt?: Date | null;
+    status?: IntakeStatus;
+    answers?: any | null;
+    submittedAt?: Date | null;
+    sopText?: string | null;
+    sopMeta?: any | null;
+  },
+): Promise<boolean> {
+  await ensureProfilerTable();
+  const pool = getDbPool();
+  const cols: string[] = [];
+  const params: any[] = [];
+  if (patch.intakeToken !== undefined) { cols.push("intake_token = ?"); params.push(patch.intakeToken); }
+  if (patch.intakeExpiresAt !== undefined) { cols.push("intake_expires_at = ?"); params.push(patch.intakeExpiresAt); }
+  if (patch.status !== undefined) { cols.push("status = ?"); params.push(patch.status); }
+  if (patch.answers !== undefined) { cols.push("answers_json = ?"); params.push(patch.answers == null ? null : JSON.stringify(patch.answers)); }
+  if (patch.submittedAt !== undefined) { cols.push("submitted_at = ?"); params.push(patch.submittedAt); }
+  if (patch.sopText !== undefined) { cols.push("sop_text = ?"); params.push(patch.sopText); }
+  if (patch.sopMeta !== undefined) { cols.push("sop_meta_json = ?"); params.push(patch.sopMeta == null ? null : JSON.stringify(patch.sopMeta)); }
+  if (!cols.length) return false;
+  params.push(id);
+  const [result] = await pool.execute(
+    `UPDATE profiler_profiles SET ${cols.join(", ")} WHERE id = ?`,
+    params,
+  );
+  return (result as any).affectedRows === 1;
+}
+
 export async function deleteProfilerProfile(id: string): Promise<boolean> {
   await ensureProfilerTable();
   const pool = getDbPool();

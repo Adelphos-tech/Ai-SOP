@@ -22,8 +22,9 @@ export function AuthGuard({ children }: { children: React.ReactNode }) {
   const [consultant, setConsultant] = useState<ConsultantInfo | null>(null);
 
   const checkAuth = useCallback(async () => {
-    // Don't auth-check the login page itself
-    if (pathname === "/login") {
+    // Don't auth-check the login page itself or the public student intake
+    // questionnaire — the shareable token is the credential there.
+    if (pathname === "/login" || pathname?.startsWith("/intake/")) {
       setChecking(false);
       return;
     }

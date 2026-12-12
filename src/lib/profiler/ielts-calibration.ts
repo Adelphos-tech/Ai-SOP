@@ -189,14 +189,14 @@ export function computeEnglishCalibration(opts: {
         ? `Overall ${overall} but Writing ${writing} — calibrated to the lower Writing band so the SOP does not outwrite the candidate.`
         : null;
       return {
-        tier: bandToTier(writing), basis: `IELTS Writing ${writing}`,
+        tier: bandToTier(writing), basis: `IELTS Writing ${writing.toFixed(1)}`,
         calibratedBand: writing, gapNote: gap, subScores: sub,
         manualOverride: "Auto", estimated: false,
       };
     }
     if (overall != null) {
       return {
-        tier: bandToTier(overall), basis: `IELTS Overall ${overall} (Writing sub-score not found)`,
+        tier: bandToTier(overall), basis: `IELTS Overall ${overall.toFixed(1)} (Writing sub-score not found)`,
         calibratedBand: overall, gapNote: null, subScores: sub,
         manualOverride: "Auto", estimated: false,
       };
@@ -232,5 +232,93 @@ export function computeEnglishCalibration(opts: {
     tier: "BAND_6_5", basis: "No English test score found — defaulting to Band 6.5",
     calibratedBand: 6.5, gapNote: null, subScores: sub,
     manualOverride: "Auto", estimated: true,
+  };
+}
+
+// ---------- Phase 2: SOP calibration check ----------
+
+/** UI label for the pill — "(est.)" is reserved for real test conversions. */
+export function calibrationDisplayBasis(cal: EnglishCalibration | null | undefined): string {
+  if (!cal) return "—";
+  const hasScore = !!cal.subScores && ["listening", "reading", "writing", "speaking", "overall"]
+    .some((k) => (cal.subScores as any)[k] != null);
+  if (!hasScore && cal.manualOverride === "Auto") return "No test detected · Default 6.5";
+  return cal.basis;
+}
+
+/**
+ * Words a Band 5.5–6.5 writer would not plausibly produce — polished-consultancy
+ * vocabulary that makes a calibrated SOP look ghost-written. Checked only for the
+ * two lower tiers; Band 7.0+ writers may legitimately use them.
+ */
+export const ORNATE_WORDS = [
+  "endeavor", "endeavour", "plethora", "myriad", "tapestry", "delve", "underscored",
+  "underscores", "epitome", "burgeoning", "paradigm", "meticulous", "meticulously",
+  "profound", "notwithstanding", "furthermore", "moreover", "confluence",
+  "synergy", "holistic", "beacon", "odyssey", "unwavering", "indelible",
+];
+
+/** Target average sentence length (words) per tier — mirrors sentenceGuidance. */
+const TIER_SENTENCE_RANGE: Record<IeltsTierId, [number, number] | null> = {
+  BAND_5_5_6_0: [8, 15],
+  BAND_6_5: [10, 20],
+  BAND_7_0_7_5: [12, 25],
+  BAND_8_0_PLUS: null,
+};
+
+const TIER_CHECKS_ORNATE: IeltsTierId[] = ["BAND_5_5_6_0", "BAND_6_5"];
+
+export interface SopCalibrationReport {
+  wordCount: number;
+  sentenceCount: number;
+  avgSentenceLength: number;
+  bannedWordHits: string[];
+  targetAvgSentenceRange: [number, number] | null;
+  aligned: boolean;
+  notes: string[];
+}
+
+/**
+ * Lightweight lexical guard — checks a generated/edited SOP against the target
+ * tier's sentence-length rhythm and (for lower bands) the ornate-word ban list.
+ */
+export function evaluateSopCalibration(sopText: string, tier: IeltsTierId): SopCalibrationReport {
+  const text = (sopText ?? "").trim();
+  const words = text ? text.split(/\s+/).filter(Boolean) : [];
+  const wordCount = words.length;
+  const sentenceCount = text ? text.split(/[.!?…]+/).map(s => s.trim()).filter(Boolean).length : 0;
+  const avgSentenceLength = sentenceCount ? Math.round((wordCount / sentenceCount) * 10) / 10 : 0;
+
+  const range = TIER_SENTENCE_RANGE[tier];
+  const notes: string[] = [];
+
+  const bannedWordHits: string[] = [];
+  if (TIER_CHECKS_ORNATE.includes(tier)) {
+    const lower = ` ${text.toLowerCase()} `;
+    for (const w of ORNATE_WORDS) {
+      if (lower.includes(` ${w}`) || lower.includes(` ${w}s `) || lower.includes(` ${w},`) || lower.includes(` ${w}.`)) {
+        bannedWordHits.push(w);
+      }
+    }
+    if (bannedWordHits.length) {
+      notes.push(`Ornate word${bannedWordHits.length === 1 ? "" : "s"} above ${IELTS_TIERS[tier].label}: ${bannedWordHits.join(", ")} — swap for plainer vocabulary.`);
+    }
+  }
+
+  let aligned = bannedWordHits.length === 0;
+  if (range) {
+    if (sentenceCount && avgSentenceLength < range[0]) {
+      aligned = false;
+      notes.push(`Average sentence length ${avgSentenceLength} words is below the ${IELTS_TIERS[tier].label} rhythm (${range[0]}–${range[1]}) — it may read too clipped.`);
+    } else if (avgSentenceLength > range[1]) {
+      aligned = false;
+      notes.push(`Average sentence length ${avgSentenceLength} words exceeds the ${IELTS_TIERS[tier].label} rhythm (${range[0]}–${range[1]}) — simplify or split longer sentences.`);
+    }
+  }
+  if (!notes.length) notes.push(`Reads within the ${IELTS_TIERS[tier].label} target.`);
+
+  return {
+    wordCount, sentenceCount, avgSentenceLength, bannedWordHits,
+    targetAvgSentenceRange: range, aligned, notes,
   };
 }

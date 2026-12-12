@@ -105,6 +105,11 @@ export function StandaloneStudio() {
       })
       .catch(e => setConfigError(e?.message || "Could not load configuration"));
     try { setHistory(JSON.parse(localStorage.getItem(HISTORY_KEY) ?? "[]")); } catch { /* corrupt history ignored */ }
+    // Smart Profiler handoff — a generated SOP sent here pre-fills the input once.
+    try {
+      const prefill = sessionStorage.getItem("profiler_sop_draft");
+      if (prefill?.trim()) { setInput(prefill); sessionStorage.removeItem("profiler_sop_draft"); }
+    } catch { /* storage unavailable */ }
   }, []);
 
   // Default mode: recommended model for long drafts unless the user picked one.

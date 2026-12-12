@@ -1,0 +1,254 @@
+"use client";
+
+// ============================================================
+// /intake/[token] — public student questionnaire (Phase 2)
+// Standalone branded page: no portal chrome, no login. The
+// shareable token is the credential. Draft answers auto-save to
+// localStorage so mobile students never lose typing.
+// ============================================================
+
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { useParams } from "next/navigation";
+
+const MAX_CHARS = 3000;
+const DRAFT_PREFIX = "intake_draft_";
+
+interface IntakeQuestion {
+  id: string;
+  prompt: string;
+  helperText: string | null;
+  category: string | null;
+  required: boolean;
+  draftAnswer: string | null;
+}
+
+interface IntakeDto {
+  candidateName: string;
+  targetUniversity: string | null;
+  targetProgram: string | null;
+  degreeLevel: string | null;
+  status: string;
+  expiresAt: string | null;
+  submittedAt: string | null;
+  questions: IntakeQuestion[];
+}
+
+function StateCard({ title, body, tone }: { title: string; body: string; tone: "ok" | "warn" | "err" }) {
+  const cls = tone === "ok" ? "border-dvivid-success/40 bg-dvivid-success-light/40"
+    : tone === "warn" ? "border-dvivid-warning/40 bg-dvivid-warning-light/40"
+    : "border-dvivid-error/40 bg-dvivid-error-light/40";
+  return (
+    <div className={`border rounded-card p-6 text-center ${cls}`}>
+      <p className="text-base font-semibold text-dvivid-text-primary">{title}</p>
+      <p className="text-sm text-dvivid-text-secondary mt-2 leading-relaxed">{body}</p>
+    </div>
+  );
+}
+
+export default function IntakePage() {
+  const { token } = useParams<{ token: string }>();
+  const [dto, setDto] = useState<IntakeDto | null>(null);
+  const [state, setState] = useState<"loading" | "error" | "ready">("loading");
+  const [answers, setAnswers] = useState<Record<string, string>>({});
+  const [submitting, setSubmitting] = useState(false);
+  const [submittedAt, setSubmittedAt] = useState<string | null>(null);
+  const [error, setError] = useState("");
+
+  const draftKey = `${DRAFT_PREFIX}${token}`;
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch(`/api/public/intake/${token}`);
+        const data = await res.json().catch(() => ({}));
+        if (cancelled) return;
+        if (!res.ok) {
+          setDto({ candidateName: "", targetUniversity: null, targetProgram: null, degreeLevel: null, status: "INVALID", expiresAt: null, submittedAt: null, questions: [] });
+          setState("ready");
+          return;
+        }
+        const d = data.intake as IntakeDto;
+        setDto(d);
+        // Restore: server pre-fill (reopened link) first, local draft overrides.
+        const base: Record<string, string> = {};
+        for (const q of d.questions) if (q.draftAnswer) base[q.id] = q.draftAnswer;
+        try {
+          const saved = JSON.parse(localStorage.getItem(draftKey) ?? "null");
+          if (saved && typeof saved === "object") Object.assign(base, saved);
+        } catch { /* corrupt draft ignored */ }
+        setAnswers(base);
+        setState("ready");
+      } catch {
+        if (!cancelled) { setState("error"); }
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [token, draftKey]);
+
+  const setAnswer = (qid: string, v: string) => {
+    setAnswers(prev => {
+      const next = { ...prev, [qid]: v.slice(0, MAX_CHARS) };
+      try { localStorage.setItem(draftKey, JSON.stringify(next)); } catch { /* storage full — non-fatal */ }
+      return next;
+    });
+  };
+
+  const requiredMissing = useMemo(
+    () => (dto?.questions ?? []).filter(q => q.required && !(answers[q.id] ?? "").trim()),
+    [dto, answers],
+  );
+
+  const submit = useCallback(async () => {
+    if (!dto || submitting) return;
+    setError("");
+    if (requiredMissing.length) {
+      setError(`Please answer ${requiredMissing.length} required question${requiredMissing.length === 1 ? "" : "s"} before submitting.`);
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const res = await fetch(`/api/public/intake/${token}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          answers: dto.questions.map(q => ({
+            questionId: q.id, prompt: q.prompt, answer: answers[q.id] ?? "",
+          })),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 409 || res.status === 410) {
+        setDto(d => d ? { ...d, status: res.status === 409 ? "SUBMITTED" : "EXPIRED" } : d);
+        return;
+      }
+      if (!res.ok) throw new Error(data.error || "Could not submit — please try again.");
+      try { localStorage.removeItem(draftKey); } catch { /* non-fatal */ }
+      setSubmittedAt(data.submittedAt ?? new Date().toISOString());
+      setDto(d => d ? { ...d, status: "SUBMITTED" } : d);
+    } catch (e: any) {
+      setError(e?.message ?? "Could not submit — please check your connection and try again.");
+    } finally { setSubmitting(false); }
+  }, [dto, submitting, requiredMissing, token, answers, draftKey]);
+
+  const first = (dto?.candidateName ?? "").split(" ")[0] || "there";
+  const heading = state === "ready" && dto?.status === "AWAITING_STUDENT"
+    ? `Hi ${first}, please answer these questions for your Statement of Purpose`
+    : "Student Questionnaire";
+
+  return (
+    <div className="min-h-screen bg-dvivid-page-bg">
+      <div className="mx-auto max-w-2xl px-4 py-6 sm:py-10">
+        {/* ---- brand header ---- */}
+        <div className="flex items-center gap-3 mb-6">
+          <img src="/dvivid_logo.png" alt="D-Vivid" className="h-9 w-9 rounded-lg object-contain bg-white border border-dvivid-border-light" />
+          <div>
+            <p className="text-sm font-semibold text-dvivid-text-primary leading-tight">D-Vivid Consultant</p>
+            <p className="text-[11px] text-dvivid-text-muted leading-tight">Statement of Purpose · Student Intake</p>
+          </div>
+        </div>
+
+        <div className="bg-white border border-dvivid-border rounded-card shadow-card p-5 sm:p-7">
+          {state === "loading" && (
+            <div className="flex items-center justify-center py-16">
+              <span className="inline-block h-6 w-6 border-2 border-dvivid-primary border-t-transparent rounded-full animate-spin" />
+            </div>
+          )}
+
+          {state === "error" && (
+            <StateCard tone="err" title="Something went wrong"
+              body="We couldn't load your questionnaire. Check your connection and reload the page — if it keeps failing, ask your counselor for a fresh link." />
+          )}
+
+          {state === "ready" && dto && (
+            <>
+              <h1 className="text-lg sm:text-xl font-semibold text-dvivid-text-primary">{heading}</h1>
+              {(dto.targetUniversity || dto.targetProgram || dto.degreeLevel) && (
+                <div className="mt-2 flex flex-wrap gap-2">
+                  {[dto.targetProgram, dto.targetUniversity, dto.degreeLevel].filter(Boolean).map((t, i) => (
+                    <span key={i} className="inline-flex px-2.5 py-1 rounded-full bg-dvivid-primary-light text-dvivid-primary text-[11px] font-medium">{t}</span>
+                  ))}
+                </div>
+              )}
+
+              {dto.status === "INVALID" && (
+                <div className="mt-5"><StateCard tone="err" title="This link isn't valid"
+                  body="The link may be wrong or was never issued. Please ask your counselor to send you a fresh questionnaire link." /></div>
+              )}
+              {dto.status === "REVOKED" && (
+                <div className="mt-5"><StateCard tone="err" title="This link was revoked"
+                  body="Your counselor has disabled this questionnaire link. Ask them for a new one if you still need to submit answers." /></div>
+              )}
+              {dto.status === "EXPIRED" && (
+                <div className="mt-5"><StateCard tone="warn" title="This link has expired"
+                  body="The questionnaire closed on its expiry date. Ask your counselor for a new link — it only takes them a moment." /></div>
+              )}
+              {dto.status === "DRAFT" && (
+                <div className="mt-5"><StateCard tone="warn" title="Not open yet"
+                  body="Your counselor hasn't opened this questionnaire yet. Try the link again a little later." /></div>
+              )}
+              {(dto.status === "SUBMITTED" || dto.status === "SOP_READY") && (
+                <div className="mt-5"><StateCard tone="ok" title="Answers received — thank you!"
+                  body="Your answers are with your counselor now and they'll use them to draft your Statement of Purpose. You don't need to do anything else on this page." /></div>
+              )}
+
+              {dto.status === "AWAITING_STUDENT" && (
+                <>
+                  <p className="mt-2 text-xs text-dvivid-text-muted">
+                    {dto.questions.length} questions · required ones are marked · your typing is saved on this device automatically
+                    {dto.expiresAt && <> · link valid until {new Date(dto.expiresAt).toLocaleDateString()}</>}
+                  </p>
+                  <div className="mt-5 space-y-5">
+                    {dto.questions.map((q, i) => (
+                      <div key={q.id}>
+                        <div className="flex items-start justify-between gap-2 mb-1.5">
+                          <label htmlFor={`q-${q.id}`} className="text-sm font-medium text-dvivid-text-primary">
+                            {i + 1}. {q.prompt}
+                            {q.required && <span className="text-dvivid-error ml-1" aria-label="required">*</span>}
+                          </label>
+                          {q.category && <span className="shrink-0 px-2 py-0.5 rounded-full bg-dvivid-surface-alt text-[10px] text-dvivid-text-muted">{q.category}</span>}
+                        </div>
+                        {q.helperText && <p className="text-xs text-dvivid-text-muted mb-1.5">{q.helperText}</p>}
+                        <textarea
+                          id={`q-${q.id}`}
+                          value={answers[q.id] ?? ""}
+                          onChange={e => setAnswer(q.id, e.target.value)}
+                          rows={4}
+                          maxLength={MAX_CHARS}
+                          placeholder="Type your answer here…"
+                          className="w-full px-3 py-2.5 border border-dvivid-border rounded-input text-sm focus:outline-none focus:shadow-focus resize-y"
+                        />
+                        <div className="flex justify-between mt-1">
+                          <span className="text-[11px] text-dvivid-text-muted">{q.required ? "Required" : "Optional"}</span>
+                          <span className="text-[11px] text-dvivid-text-muted tabular-nums">{(answers[q.id] ?? "").length}/{MAX_CHARS}</span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  {error && <p className="mt-4 text-sm text-dvivid-error" role="alert">{error}</p>}
+
+                  <button
+                    onClick={submit}
+                    disabled={submitting}
+                    className="mt-6 w-full sm:w-auto px-6 py-3 rounded-button bg-dvivid-primary text-white text-sm font-semibold hover:bg-dvivid-primary-dark transition-colors disabled:opacity-60"
+                  >
+                    {submitting ? "Submitting…" : "Submit Answers"}
+                  </button>
+                </>
+              )}
+
+              {submittedAt && dto.status === "SUBMITTED" && (
+                <p className="mt-3 text-xs text-dvivid-text-muted">Submitted {new Date(submittedAt).toLocaleString()}</p>
+              )}
+            </>
+          )}
+        </div>
+
+        <p className="mt-6 text-center text-[11px] text-dvivid-text-muted">
+          Sent by your D-Vivid counselor · answers go straight to their desk
+        </p>
+      </div>
+    </div>
+  );
+}

@@ -77,6 +77,7 @@ export default function ProfilerPage() {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
   const [search, setSearch] = useState("");
+  const [statusFilter, setStatusFilter] = useState<"" | "SUBMITTED" | "AWAITING_STUDENT" | "DRAFT" | "SOP_READY">("");
 
   const [uploadOpen, setUploadOpen] = useState(false);
   const [picked, setPicked] = useState<File[]>([]);
@@ -308,14 +309,33 @@ export default function ProfilerPage() {
         </div>
       )}
 
-      <div className="flex items-center gap-3 mb-3">
+      <div className="flex flex-wrap items-center gap-3 mb-3">
         <input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search by candidate name…"
           className="w-72 px-3 py-2 border border-dvivid-border rounded-input text-sm focus:outline-none focus:shadow-focus" />
+        <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="Filter by status">
+          {([["", "All"], ["SUBMITTED", "Submitted"], ["AWAITING_STUDENT", "Awaiting Student"], ["DRAFT", "Draft"], ["SOP_READY", "SOP Ready"]] as const).map(([v, label]) => {
+            const count = v ? profiles.filter(p => p.status === v).length : 0;
+            const active = statusFilter === v;
+            return (
+              <button key={v || "all"} role="tab" aria-selected={active} onClick={() => setStatusFilter(v as any)}
+                className={`px-3 py-1.5 rounded-full text-xs font-medium border transition-colors ${active ? "bg-dvivid-primary text-white border-dvivid-primary" : "bg-white text-dvivid-text-secondary border-dvivid-border hover:border-dvivid-primary/60"}`}>
+                {label}
+                {v === "SUBMITTED" && count > 0 && (
+                  <span className={`ml-1.5 inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full text-[10px] font-bold ${active ? "bg-white text-dvivid-primary" : "bg-dvivid-primary text-white"}`}>
+                    {count}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
       </div>
 
       <div className="bg-white border border-dvivid-border rounded-card shadow-card overflow-hidden">
         {loading ? <LoadingRows /> : loadError ? <ErrorState description={loadError} onRetry={() => load(search)} /> : !profiles.length ? (
           <EmptyState title="No profiles yet" description="Upload a candidate's documents to build their first Smart Profile." />
+        ) : statusFilter && !profiles.some(p => p.status === statusFilter) ? (
+          <EmptyState title={`No ${STATUS_LABEL[statusFilter]?.toLowerCase() ?? ""} profiles`} description="Profiles move here as students submit their questionnaires." />
         ) : (
           <table className="w-full text-sm">
             <thead>
@@ -330,7 +350,7 @@ export default function ProfilerPage() {
               </tr>
             </thead>
             <tbody>
-              {profiles.map(p => (
+              {profiles.filter(p => !statusFilter || p.status === statusFilter).map(p => (
                 <tr key={p.id} className="border-b border-dvivid-border-light last:border-0 hover:bg-dvivid-surface-alt/50">
                   <td className="px-4 py-3 font-medium text-dvivid-text-primary">{p.candidateName}</td>
                   <td className="px-4 py-3 text-dvivid-text-secondary">{p.targetProgram ?? "—"}</td>

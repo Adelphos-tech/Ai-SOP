@@ -5,9 +5,9 @@ import { NextRequest } from "next/server";
 import { AuthError, authErrorResponse } from "@/lib/auth/consultant-session";
 import { jsonNoStore, requireUser } from "@/lib/auth/rbac";
 import {
-  deleteProfilerProfile, getProfilerProfile, updateProfilerProfile,
+  deleteProfilerProfile, getProfilerProfile, updateProfilerProfile, updateProfilerIntake,
 } from "@/lib/profiler/profiler-store";
-import { computeEnglishCalibration, MANUAL_OVERRIDE_VALUES } from "@/lib/profiler/ielts-calibration";
+import { computeEnglishCalibration, evaluateSopCalibration, MANUAL_OVERRIDE_VALUES } from "@/lib/profiler/ielts-calibration";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -71,7 +71,26 @@ export async function PATCH(request: NextRequest, { params }: Params) {
       });
     }
 
+    // Inline SOP draft edits — recompute word count + calibration report.
+    let sopSaved = false;
+    if (typeof body.sopText === "string") {
+      const tier = existing.englishCalibration?.tier ?? "BAND_6_5";
+      const report = evaluateSopCalibration(body.sopText, tier);
+      sopSaved = await updateProfilerIntake(id, {
+        sopText: body.sopText,
+        sopMeta: {
+          ...(existing.sopMeta ?? {}),
+          wordCount: report.wordCount,
+          appliedTier: tier,
+          calibrationReport: report,
+          editedAfterGeneration: true,
+        },
+      });
+      if (!sopSaved) return jsonNoStore({ error: "Failed to save the SOP draft.", code: "UPDATE_FAILED" }, { status: 500 });
+    }
+
     if (!Object.keys(patch).length) {
+      if (sopSaved) return jsonNoStore({ profile: await getProfilerProfile(id) });
       return jsonNoStore({ error: "Nothing to update.", code: "EMPTY_PATCH" }, { status: 400 });
     }
     const ok = await updateProfilerProfile(id, patch);
