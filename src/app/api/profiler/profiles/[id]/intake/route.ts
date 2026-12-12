@@ -15,8 +15,19 @@ type Params = { params: Promise<{ id: string }> };
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+/**
+ * Public origin for shareable links. `request.url` behind nginx carries the
+ * upstream scheme (http) — the real scheme lives in x-forwarded-proto and the
+ * public host in Host. Never produce a localhost/127.0.0.1 link.
+ */
+function publicOrigin(request: NextRequest): string {
+  const proto = (request.headers.get("x-forwarded-proto") ?? "https").split(",")[0].trim();
+  const host = (request.headers.get("x-forwarded-host") ?? request.headers.get("host") ?? new URL(request.url).host).split(",")[0].trim();
+  return `${proto}://${host}`;
+}
+
 const shareUrl = (request: NextRequest, token: string) =>
-  `${new URL(request.url).origin}/intake/${token}`;
+  `${publicOrigin(request)}/intake/${token}`;
 
 const linkPayload = (request: NextRequest, rec: any) => ({
   token: rec.intakeToken,

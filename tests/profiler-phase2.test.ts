@@ -90,6 +90,20 @@ async function main() {
     link = await res.json();
     assert.ok(link.token.length >= 30, "token is long and unguessable");
     assert.match(link.shareUrl, new RegExp(`/intake/${link.token}$`));
+
+    // Behind nginx the public origin must come from forwarded headers,
+    // never the upstream http://127.0.0.1:5010 or a plain-http host.
+    const proxied = await createIntake(req(`/api/profiler/profiles/${profile.id}/intake`, authed({
+      method: "POST",
+      headers: {
+        "x-forwarded-proto": "https",
+        "x-forwarded-host": "sop.adelphostech.com",
+        host: "sop.adelphostech.com",
+      },
+    })), idp(profile.id));
+    const proxiedLink = await proxied.json();
+    assert.equal(proxiedLink.shareUrl, `https://sop.adelphostech.com/intake/${link.token}`);
+    assert.ok(!/127\.0\.0\.1|localhost|http:\/\/(?!s)/.test(proxiedLink.shareUrl));
     assert.equal(link.status, "AWAITING_STUDENT");
     const days = (new Date(link.expiresAt).getTime() - now) / 86400000;
     assert.ok(days > 13 && days < 15, `~14-day expiry (got ${days.toFixed(1)})`);
@@ -140,9 +154,16 @@ async function main() {
     assert.equal(ex.intake.status, "EXPIRED");
 
     const p4 = await baseProfile();
-    await updateProfilerIntake(p4.id, { intakeToken: "submitted-tok", intakeExpiresAt: new Date(now + 86400000), status: "SUBMITTED", submittedAt: new Date(), answers: [] });
+    await updateProfilerIntake(p4.id, {
+      intakeToken: "submitted-tok", intakeExpiresAt: new Date(now + 86400000), status: "SUBMITTED",
+      submittedAt: new Date(),
+      answers: [{ questionId: "q1", prompt: "Why this program?", answer: "secret student answer" }],
+    });
     const sub = await (await publicIntake(req("/api/public/intake/submitted-tok"), tokp("submitted-tok"))).json();
     assert.equal(sub.intake.status, "SUBMITTED");
+    assert.equal(sub.intake.questions.length, 0, "submitted link exposes no questions");
+    assert.ok(!JSON.stringify(sub.intake).includes("secret student answer"), "submitted answers never leave the DTO");
+    assert.ok(!JSON.stringify(sub.intake).includes("draftAnswer"), "no draftAnswer outside AWAITING_STUDENT");
   });
 
   /* ---------- public POST ---------- */
