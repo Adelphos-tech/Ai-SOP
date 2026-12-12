@@ -175,6 +175,47 @@ async function exec(sql, params = []) {
     return [row ? [row] : []];
   }
 
+  // ---- schema DDL is a no-op in the mock (no real schema) ----
+  if (/^CREATE TABLE/.test(s)) return [{ affectedRows: 0 }];
+
+  // ---- profiler_profiles (Smart Profiler Phase 1) ----
+  if (/^INSERT INTO profiler_profiles/.test(s)) {
+    if (!store.profilerProfiles) store.profilerProfiles = {};
+    const cols = s.match(/\(([^)]+)\)\s*VALUES/)[1].split(",").map(c => c.trim());
+    const vals = s.match(/VALUES\s*\(([^)]+)\)/)[1].split(",").map(v => v.trim());
+    const row = {};
+    let p = 0;
+    cols.forEach((c, i) => { row[c] = vals[i] === "?" ? params[p++] : vals[i].replace(/^'|'$/g, ""); });
+    row.created_at = new Date(); row.updated_at = new Date();
+    store.profilerProfiles[row.id] = row;
+    return [{ affectedRows: 1 }];
+  }
+  if (/^SELECT \* FROM profiler_profiles WHERE id = \?$/.test(s)) {
+    const row = store.profilerProfiles?.[params[0]];
+    return [row ? [row] : []];
+  }
+  if (/^SELECT .*FROM profiler_profiles/.test(s)) {
+    const rows = Object.values(store.profilerProfiles ?? {})
+      .filter(r => params[0] === "%%" || String(r.candidate_name ?? "").toLowerCase().includes(params[0].replace(/%/g, "").toLowerCase()))
+      .sort(sortByCreatedDesc).map(r => ({ ...r }));
+    return [rows];
+  }
+  if (/^UPDATE profiler_profiles SET /.test(s)) {
+    const m = s.match(/^UPDATE profiler_profiles SET (.+?) WHERE id = \?$/);
+    const cols = m[1].split(",").map(x => x.trim().split(/\s+/)[0]);
+    const id = params[params.length - 1];
+    const row = store.profilerProfiles?.[id];
+    if (!row) return [{ affectedRows: 0 }];
+    cols.forEach((col, i) => { row[col] = params[i]; });
+    row.updated_at = new Date();
+    return [{ affectedRows: 1 }];
+  }
+  if (/^DELETE FROM profiler_profiles WHERE id = \?$/.test(s)) {
+    const existed = !!store.profilerProfiles?.[params[0]];
+    if (existed) delete store.profilerProfiles[params[0]];
+    return [{ affectedRows: existed ? 1 : 0 }];
+  }
+
   // ---- ryne spend ledger (writing-review-spend-ledger tests) ----
 
   // INSERT IGNORE INTO ryne_spend_counters (scope,scope_key) VALUES ('day', ?), ('total','ALL')

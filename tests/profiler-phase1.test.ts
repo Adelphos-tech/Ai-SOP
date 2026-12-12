@@ -1,0 +1,346 @@
+/* Smart Profiler Phase 1 — auth, IELTS calibration, 2-stage analysis,
+ * PATCH persistence. Mocked DB + OpenAI — no live network calls.
+ *
+ *   NODE_OPTIONS="--import ./tests/mysql2-mock-preload.mjs" \
+ *     npx tsx tests/profiler-phase1.test.ts
+ */
+import assert from "node:assert/strict";
+import { createHash } from "crypto";
+import { NextRequest } from "next/server";
+
+import { GET as listProfiles } from "../src/app/api/profiler/profiles/route";
+import { GET as getProfile, PATCH as patchProfile, DELETE as deleteProfile } from "../src/app/api/profiler/profiles/[id]/route";
+import { POST as analyze } from "../src/app/api/profiler/analyze/route";
+import {
+  computeEnglishCalibration, bandToTier,
+  toeflWritingToBand, pteWritingToBand, duolingoToBand,
+} from "../src/lib/profiler/ielts-calibration";
+import {
+  analyzeSingleFile, analyzeFiles, synthesizeProfile, redactSensitiveIds,
+  fileKind, magicKind, STAGE_A_SCHEMA, STAGE_B_SCHEMA, type FileResult,
+} from "../src/lib/profiler/document-analysis";
+import { createProfilerProfile, getProfilerProfile, listProfilerProfiles } from "../src/lib/profiler/profiler-store";
+import { getOpenAIClient } from "../src/lib/ai/openai-client";
+
+let pass = 0, fail = 0;
+async function check(name: string, fn: () => void | Promise<void>) {
+  try { await fn(); pass++; console.log(`PASS  ${name}`); }
+  catch (e: any) { fail++; console.log(`FAIL  ${name}: ${e?.message ?? e}`); }
+}
+
+// ---------- auth fixture (mirrors admin-users.test.ts) ----------
+const now = Date.now();
+const COUNSELOR = { id: "c-1", email: "kai@dvivid.test", name: "Kai Counselor", role: "CONSULTANT", organization_id: null, is_active: 1 };
+const TOKEN = "7".repeat(64);
+const tokenHash = (t: string) => createHash("sha256").update(t).digest("hex");
+function seedDb() {
+  globalThis.__MOCK_DB = {
+    consultants: { [COUNSELOR.id]: { ...COUNSELOR, password_hash: "x", created_at: new Date(), updated_at: new Date() } },
+    sessionRows: {},
+    profilerProfiles: {},
+  } as any;
+  (globalThis.__MOCK_DB as any).sessionRows[tokenHash(TOKEN)] = {
+    session_id: "sess-1", expires_at: new Date(now + 3600_000),
+    consultant_id: COUNSELOR.id, email: COUNSELOR.email, name: COUNSELOR.name,
+    role: COUNSELOR.role, organization_id: null, is_active: 1,
+  };
+}
+const req = (path: string, init: RequestInit = {}) => new NextRequest(`http://localhost${path}`, init);
+const authed = (init: RequestInit = {}) => ({ ...init, headers: { ...(init.headers || {}), cookie: `dvivid_session=${TOKEN}` } });
+const params = (id: string) => ({ params: Promise.resolve({ id }) });
+const json = (b: any): RequestInit => ({ method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(b) });
+
+// ---------- fake OpenAI client ----------
+const fakeResponses = (body: string | { refusal: true }) => ({
+  responses: {
+    create: async () => typeof body === "string"
+      ? { status: "completed", output: [], output_text: body, usage: { input_tokens: 10, output_tokens: 20 } }
+      : { status: "completed", output: [{ type: "refusal" }], output_text: "", usage: { input_tokens: 5, output_tokens: 0 } },
+  },
+});
+const extraction = (over: any = {}) => JSON.stringify({
+  documentType: "TRANSCRIPT", summary: "s", education: [{ degree: "B.Com", institution: "Mumbai U" }],
+  workExperience: [], projects: [], testScores: [], certifications: [], achievements: [],
+  englishTest: null, ...over,
+});
+
+async function main() {
+  seedDb();
+
+  /* ---------- auth enforcement ---------- */
+  for (const [label, call] of [
+    ["GET /api/profiler/profiles", () => listProfiles(req("/api/profiler/profiles"))],
+    ["GET /api/profiler/profiles/x", () => getProfile(req("/api/profiler/profiles/x"), params("x"))],
+    ["PATCH /api/profiler/profiles/x", () => patchProfile(req("/api/profiler/profiles/x", json({})), params("x"))],
+    ["DELETE /api/profiler/profiles/x", () => deleteProfile(req("/api/profiler/profiles/x"), params("x"))],
+    ["POST /api/profiler/analyze", () => analyze(req("/api/profiler/analyze", { method: "POST" }))],
+  ] as [string, () => Promise<Response>][]) {
+    await check(`${label} without session → 401`, async () => {
+      assert.equal((await call()).status, 401);
+    });
+  }
+
+  /* ---------- IELTS calibration ---------- */
+  await check("Writing-weighted: Overall 7.0 + Writing 6.0 → BAND_5_5_6_0 with gap note", () => {
+    const c = computeEnglishCalibration({ subScores: { test: "IELTS", listening: 7.5, reading: 7.0, writing: 6.0, speaking: 7.0, overall: 7.0 } });
+    assert.equal(c.tier, "BAND_5_5_6_0");
+    assert.equal(c.calibratedBand, 6.0);
+    assert.match(c.gapNote ?? "", /Overall 7 but Writing 6/i);
+  });
+  await check("TOEFL fallback → estimated band, labeled", () => {
+    const c = computeEnglishCalibration({ subScores: { test: "TOEFL", writing: 25, overall: 100 } });
+    assert.equal(c.tier, "BAND_7_0_7_5");
+    assert.equal(c.estimated, true);
+    assert.match(c.basis, /Estimated from TOEFL/);
+  });
+  await check("PTE fallback → estimated", () => {
+    const c = computeEnglishCalibration({ subScores: { test: "PTE", writing: 60 } });
+    assert.equal(c.tier, "BAND_6_5");
+    assert.equal(c.estimated, true);
+  });
+  await check("manual override 8.0 → BAND_8_0_PLUS regardless of scores", () => {
+    const c = computeEnglishCalibration({
+      subScores: { test: "IELTS", writing: 5.5, overall: 6.0 },
+      manualOverride: "8.0",
+    });
+    assert.equal(c.tier, "BAND_8_0_PLUS");
+    assert.equal(c.manualOverride, "8.0");
+  });
+  await check("no score → conservative BAND_6_5 default, flagged estimated", () => {
+    const c = computeEnglishCalibration({});
+    assert.equal(c.tier, "BAND_6_5");
+    assert.equal(c.estimated, true);
+  });
+  await check("band mapping sanity (toefl/pte/duolingo/tier)", () => {
+    assert.equal(toeflWritingToBand(30), 8.0);
+    assert.equal(pteWritingToBand(50), 6.0);
+    assert.equal(duolingoToBand(130), 7.5);
+    assert.equal(bandToTier(7.5), "BAND_7_0_7_5");
+  });
+
+  /* ---------- file kind / magic ---------- */
+  await check("corrupt file (extension/content mismatch) → warning, not crash", async () => {
+    const r = await analyzeSingleFile({
+      fileName: "marks.pdf", mime: "application/pdf",
+      buffer: Buffer.from("plain text, not a pdf at all"),
+      client: fakeResponses(extraction()) as any, model: "m",
+    });
+    assert.equal(r.result.status, "warning");
+    assert.match(r.result.warning ?? "", /doesn't match/);
+  });
+  await check("unsupported extension → warning, not crash", async () => {
+    const r = await analyzeSingleFile({
+      fileName: "data.csv", mime: "text/csv", buffer: Buffer.from("a,b"),
+      client: fakeResponses(extraction()) as any, model: "m",
+    });
+    assert.equal(r.result.status, "warning");
+  });
+  await check("txt file → stage A extraction ok with documentType", async () => {
+    const r = await analyzeSingleFile({
+      fileName: "cv.txt", mime: "text/plain", buffer: Buffer.from("John Doe — B.Com, Mumbai University"),
+      client: fakeResponses(extraction()) as any, model: "m",
+    });
+    assert.equal(r.result.status, "ok");
+    assert.equal(r.result.documentType, "TRANSCRIPT");
+  });
+  await check("OpenAI refusal → per-file warning, batch continues", async () => {
+    const { results } = await analyzeFiles({
+      files: [
+        { fileName: "a.txt", mime: "text/plain", buffer: Buffer.from("doc a") },
+        { fileName: "b.txt", mime: "text/plain", buffer: Buffer.from("doc b") },
+      ],
+      client: fakeResponses({ refusal: true }) as any, model: "m",
+    });
+    assert.equal(results.every(r => r.status === "warning" && /declined/i.test(r.warning ?? "")), true);
+  });
+  await check("time budget: files never started are marked skipped, not lost", async () => {
+    const ac = new AbortController(); ac.abort();
+    const { results } = await analyzeFiles({
+      files: [{ fileName: "a.txt", mime: "text/plain", buffer: Buffer.from("a") }, { fileName: "b.txt", mime: "text/plain", buffer: Buffer.from("b") }],
+      client: fakeResponses(extraction()) as any, model: "m", signal: ac.signal,
+    });
+    assert.equal(results.length, 2);
+    assert.ok(results.every(r => r.status === "warning" && /ran out of time/.test(r.warning ?? "")));
+  });
+  await check("magic-byte detection: %PDF header → pdf", () => {
+    assert.equal(magicKind(Buffer.from("%PDF-1.7 junk")), "pdf");
+    assert.equal(magicKind(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a])), "image");
+    assert.equal(magicKind(Buffer.from("hello world")), "text");
+    assert.equal(fileKind("x.docx", ""), "docx");
+  });
+  await check("PII redaction strips Aadhaar/PAN/passport/SSN", () => {
+    const t = redactSensitiveIds("Aadhaar 1234 5678 9012 PAN ABCDE1234F Pass A1234567 SSN 123-45-6789");
+    assert.ok(!/1234[\s-]?5678[\s-]?9012/.test(t));
+    assert.ok(!/ABCDE1234F/.test(t));
+    assert.ok(!/A1234567/.test(t));
+    assert.ok(!/123-45-6789/.test(t));
+  });
+
+  /* ---------- Stage B synthesis + conflict hierarchy ---------- */
+  await check("synthesis passes transcript-over-resume conflicts through", async () => {
+    const syn = {
+      candidateProfile: { name: "Aesha S", email: null, phone: null, education: [], workExperience: [], projects: [], testScores: [], certifications: [], achievements: [], detectedTargetProgram: "MDes" },
+      conflicts: [{
+        field: "cgpa", chosenValue: "8.2", chosenSource: "transcript.pdf",
+        alternatives: [{ value: "8.9", source: "resume.docx" }],
+        reason: "Official transcript outranks the resume claim.",
+      }],
+      profileBrief: {
+        executiveSummary: "s", strengths: [], gapsAndRisks: [],
+        recommendedSopAngle: { openingHook: "h", narrativeArc: "a", careerGoals: "g" },
+      },
+      suggestedQuestions: [{ prompt: "Why this program?", helperText: null, category: "Motivation", required: true }],
+    };
+    const files: FileResult[] = [{ fileName: "t.pdf", documentType: "TRANSCRIPT", status: "ok", extraction: JSON.parse(extraction()) }];
+    const { synthesis } = await synthesizeProfile({
+      fileResults: files, client: fakeResponses(JSON.stringify(syn)) as any, model: "m",
+    });
+    assert.equal(synthesis!.conflicts[0].chosenSource, "transcript.pdf");
+    assert.equal(synthesis!.suggestedQuestions.length, 1);
+  });
+  await check("synthesis with zero usable files returns null (no crash)", async () => {
+    const { synthesis } = await synthesizeProfile({
+      fileResults: [{ fileName: "x.pdf", documentType: null, status: "warning" }],
+      client: fakeResponses("{}") as any, model: "m",
+    });
+    assert.equal(synthesis, null);
+  });
+
+  await check("strict schemas: every object closed and every property required", () => {
+    const walk = (node: any, path: string) => {
+      if (!node || typeof node !== "object") return;
+      if (node.type === "object") {
+        assert.equal(node.additionalProperties, false, `${path} must set additionalProperties:false`);
+        assert.deepEqual([...(node.required ?? [])].sort(), Object.keys(node.properties ?? {}).sort(), `${path} must require every key`);
+      }
+      for (const [k, v] of Object.entries(node)) walk(v, `${path}.${k}`);
+    };
+    walk(STAGE_A_SCHEMA.schema, "A");
+    walk(STAGE_B_SCHEMA.schema, "B");
+  });
+
+  /* ---------- POST /api/profiler/analyze end-to-end (mocked OpenAI) ---------- */
+  await check("analyze: corrupt file warns, transcript wins conflict, DRAFT persisted, no file_id created", async () => {
+    process.env.OPENAI_API_KEY = "test-key";
+    const client: any = getOpenAIClient();
+    let filesApiCalls = 0;
+    client.files = { create: async () => { filesApiCalls++; return { id: "file-x" }; }, del: async () => { filesApiCalls++; } };
+    const synthesis = {
+      candidateProfile: { name: "Aesha Shah", email: null, phone: null, education: [], workExperience: [], projects: [], testScores: [], certifications: [], achievements: [], detectedTargetProgram: "MDes" },
+      conflicts: [{ field: "cgpa", chosenValue: "8.2", chosenSource: "transcript.txt", alternatives: [{ value: "8.9", source: "resume.txt" }], reason: "Official transcript outranks resume." }],
+      profileBrief: { executiveSummary: "s", strengths: [], gapsAndRisks: [], recommendedSopAngle: { openingHook: "h", narrativeArc: "a", careerGoals: "g" } },
+      suggestedQuestions: [
+        { prompt: "Why design?", helperText: null, category: "Motivation", required: true },
+        { prompt: "Why UVic?", helperText: null, category: "Program Fit", required: true },
+        { prompt: "Goals?", helperText: null, category: "Goals", required: true },
+        { prompt: "Explain the 2022 gap", helperText: null, category: "Gap Explanation", required: false },
+      ],
+    };
+    let call = 0;
+    client.responses = { create: async () => {
+      call++;
+      const text = call <= 2
+        ? extraction({ englishTest: call === 1 ? { test: "IELTS", listening: 7.5, reading: 7, writing: 6, speaking: 7, overall: 7 } : null })
+        : JSON.stringify(synthesis);
+      return { status: "completed", output: [], output_text: text, usage: { input_tokens: 1, output_tokens: 1 } };
+    } };
+    const form = new FormData();
+    form.append("files", new File(["Official transcript CGPA 8.2"], "transcript.txt", { type: "text/plain" }));
+    form.append("files", new File(["Resume claims CGPA 8.9"], "resume.txt", { type: "text/plain" }));
+    form.append("files", new File(["not really a pdf"], "broken.pdf", { type: "application/pdf" }));
+    form.append("targetProgram", "MDes");
+    const res = await analyze(req("/api/profiler/analyze", authed({ method: "POST", body: form })));
+    assert.equal(res.status, 201);
+    assert.equal(res.headers.get("cache-control"), "private, no-store");
+    const { profile } = await res.json();
+    assert.equal(profile.status, "DRAFT");
+    assert.equal(profile.candidateName, "Aesha Shah");
+    assert.equal(profile.profile.conflicts[0].chosenSource, "transcript.txt");
+    const broken = profile.profile.fileResults.find((f: any) => f.fileName === "broken.pdf");
+    assert.equal(broken.status, "warning");
+    assert.equal(profile.englishCalibration.tier, "BAND_5_5_6_0");
+    assert.equal(profile.questions.length, 4);
+    assert.ok(profile.questions.every((q: any) => q.source === "ai" && q.id));
+    assert.equal(filesApiCalls, 0, "PDFs go inline — no temporary file_id may be created");
+    // cleanup so later list assertions start empty
+    await deleteProfile(req(`/api/profiler/profiles/${profile.id}`, authed()), params(profile.id));
+  });
+
+  await check("analyze tops up to 4 questions with core SOP defaults when AI returns fewer", async () => {
+    const client: any = getOpenAIClient();
+    let call = 0;
+    client.responses = { create: async () => {
+      call++;
+      const text = call === 1 ? extraction() : JSON.stringify({
+        candidateProfile: { name: "Few Q", email: null, phone: null, education: [], workExperience: [], projects: [], testScores: [], certifications: [], achievements: [], detectedTargetProgram: null },
+        conflicts: [],
+        profileBrief: { executiveSummary: "s", strengths: [], gapsAndRisks: [], recommendedSopAngle: { openingHook: "h", narrativeArc: "a", careerGoals: "g" } },
+        suggestedQuestions: [{ prompt: "Why design?", helperText: null, category: "Motivation", required: true }],
+      });
+      return { status: "completed", output: [], output_text: text, usage: { input_tokens: 1, output_tokens: 1 } };
+    } };
+    const form = new FormData();
+    form.append("files", new File(["transcript"], "t.txt", { type: "text/plain" }));
+    const res = await analyze(req("/api/profiler/analyze", authed({ method: "POST", body: form })));
+    assert.equal(res.status, 201);
+    const { profile } = await res.json();
+    assert.equal(profile.questions.length, 4);
+    assert.equal(profile.questions.filter((q: any) => q.category === "Motivation").length, 1, "no duplicate core category");
+    assert.equal(profile.questions.filter((q: any) => q.source === "default").length, 3);
+    await deleteProfile(req(`/api/profiler/profiles/${profile.id}`, authed()), params(profile.id));
+  });
+
+  /* ---------- store + PATCH persistence ---------- */
+  const seeded = await createProfilerProfile({
+    createdByConsultantId: COUNSELOR.id, candidateName: "Test Candidate",
+    targetProgram: "MBA", profile: { name: "Test Candidate", conflicts: [], fileResults: [] },
+    brief: { executiveSummary: "s" },
+    englishCalibration: computeEnglishCalibration({ subScores: { test: "IELTS", writing: 6.0, overall: 7.0 } }),
+    questions: [{ id: "q1", prompt: "Why this field?", category: "Motivation", source: "ai", required: true }],
+  });
+
+  await check("list shows the saved profile with tier + question count", async () => {
+    const list = await listProfilerProfiles();
+    assert.equal(list.length, 1);
+    assert.equal(list[0].ieltsTier, "BAND_5_5_6_0");
+    assert.equal(list[0].questionCount, 1);
+  });
+  await check("GET profile returns full record (authed)", async () => {
+    const res = await getProfile(req(`/api/profiler/profiles/${seeded.id}`, authed()), params(seeded.id));
+    assert.equal(res.status, 200);
+    const d = await res.json();
+    assert.equal(d.profile.candidateName, "Test Candidate");
+  });
+  await check("PATCH persists counselor edits + custom questions + override", async () => {
+    const res = await patchProfile(req(`/api/profiler/profiles/${seeded.id}`, authed(json({
+      candidateName: "Renamed Candidate",
+      questions: [
+        { id: "q1", prompt: "Edited prompt", category: "Motivation", source: "ai", required: false },
+        { id: "q2", prompt: "My custom question", category: "Custom", source: "counselor", required: true },
+      ],
+      manualOverride: "7.5",
+    }))), params(seeded.id));
+    assert.equal(res.status, 200);
+    const d = await res.json();
+    assert.equal(d.profile.candidateName, "Renamed Candidate");
+    assert.equal(d.profile.questions.length, 2);
+    assert.equal(d.profile.questions[1].source, "counselor");
+    assert.equal(d.profile.englishCalibration.tier, "BAND_7_0_7_5");
+    assert.equal(d.profile.englishCalibration.manualOverride, "7.5");
+  });
+  await check("PATCH on missing profile → 404", async () => {
+    const res = await patchProfile(req("/api/profiler/profiles/nope", authed(json({ candidateName: "x" }))), params("nope"));
+    assert.equal(res.status, 404);
+  });
+  await check("DELETE removes the profile", async () => {
+    const res = await deleteProfile(req(`/api/profiler/profiles/${seeded.id}`, authed()), params(seeded.id));
+    assert.equal(res.status, 200);
+    assert.equal(await getProfilerProfile(seeded.id), null);
+    assert.equal((await listProfilerProfiles()).length, 0);
+  });
+
+  console.log(`\n${pass} passed, ${fail} failed`);
+  if (fail) process.exit(1);
+}
+
+main().catch(e => { console.error(e); process.exit(1); });

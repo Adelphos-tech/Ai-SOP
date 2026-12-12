@@ -1,0 +1,507 @@
+// ============================================================
+// Smart Profiler — 2-stage document analysis (Phase 1)
+// ============================================================
+// Stage A: per-file classification + fact extraction (parallel, 3x).
+//   .txt / .docx → extracted text sent as input_text
+//   .pdf         → sent to the Responses API as input_file
+//   images       → sent as input_image (detail: high)
+// Stage B: cross-document synthesis with a strict source-of-truth
+//   hierarchy producing the editable profile, conflicts, brief,
+//   suggested questions and per-file results.
+//
+// Sensitive government/financial IDs (passport, Aadhaar, PAN, SSN,
+// bank accounts) are NEVER extracted — redacted from text payloads
+// and forbidden by the extraction schema instructions.
+
+import type OpenAI from "openai";
+import type { EnglishSubScores } from "./ielts-calibration";
+
+export const profilerModel = () => process.env.OPENAI_MODEL_PROFILER || "gpt-6.1-sol";
+
+const STAGE_A_MODEL_TOKENS = 4000;
+const STAGE_B_MODEL_TOKENS = 8000;
+const ANALYZE_CONCURRENCY = 3;
+const MAX_TEXT_CHARS = 60_000;
+/** Budgets keep the whole request inside nginx's 300s proxy timeout. */
+export const STAGE_A_BUDGET_MS = 200_000;
+export const STAGE_B_TIMEOUT_MS = 90_000;
+const CALL_TIMEOUT_MS = 90_000;
+
+// ---------- types ----------
+
+export const DOCUMENT_TYPES = [
+  "TRANSCRIPT", "MARKSHEET", "DEGREE_CERTIFICATE", "RESUME",
+  "EXPERIENCE_LETTER", "INTERNSHIP_LETTER", "IELTS_OR_ENGLISH_TEST",
+  "OTHER_TEST_SCORE", "CERTIFICATE_OR_AWARD", "ADMIT_OR_PROGRAM_INFO", "OTHER",
+] as const;
+export type DocumentType = (typeof DOCUMENT_TYPES)[number];
+
+export interface FileExtraction {
+  documentType: DocumentType;
+  institutionOrIssuer?: string | null;
+  summary: string;
+  education: any[];
+  workExperience: any[];
+  projects: any[];
+  testScores: any[];
+  certifications: any[];
+  achievements: any[];
+  englishTest: EnglishSubScores | null;
+}
+
+export interface FileResult {
+  fileName: string;
+  documentType: DocumentType | null;
+  status: "ok" | "warning" | "failed";
+  warning?: string;
+  extraction?: FileExtraction;
+}
+
+export interface ProfileConflict {
+  field: string;
+  chosenValue: string;
+  chosenSource: string;
+  alternatives: { value: string; source: string }[];
+  reason: string;
+}
+
+export interface SuggestedQuestionShape {
+  prompt: string;
+  helperText?: string | null;
+  category: string;
+  required: boolean;
+}
+
+export interface AnalysisSynthesis {
+  candidateProfile: any;
+  conflicts: ProfileConflict[];
+  profileBrief: {
+    executiveSummary: string;
+    strengths: { title: string; detail: string }[];
+    gapsAndRisks: { title: string; detail: string; mitigation: string }[];
+    recommendedSopAngle: { openingHook: string; narrativeArc: string; careerGoals: string };
+  };
+  suggestedQuestions: SuggestedQuestionShape[];
+}
+
+// ---------- PII redaction ----------
+
+const PII_PATTERNS: RegExp[] = [
+  /\b\d{4}[\s-]?\d{4}[\s-]?\d{4}\b/g,                    // Aadhaar
+  /\b[A-Z]{5}\d{4}[A-Z]\b/g,                            // PAN
+  /\b[A-Z][0-9]{7}\b/g,                                 // Indian passport
+  /\b\d{3}-\d{2}-\d{4}\b/g,                             // SSN
+  /\b\d{9,18}\b/g,                                      // bank account-like
+];
+export function redactSensitiveIds(text: string): string {
+  let out = text;
+  for (const re of PII_PATTERNS) out = out.replace(re, "[REDACTED-ID]");
+  return out;
+}
+
+// ---------- text extraction ----------
+
+export async function extractDocxText(buffer: Buffer): Promise<string> {
+  const mammoth = (await import("mammoth")).default;
+  const res = await mammoth.extractRawText({ buffer });
+  return (res.value ?? "").trim();
+}
+
+// ---------- Stage A schema ----------
+
+// Strict Structured Outputs: every object closed, every key required,
+// optional values expressed as nullable.
+const NS = { anyOf: [{ type: "string" }, { type: "null" }] };
+const closed = (fields: string[]) => ({
+  type: "array",
+  items: {
+    type: "object", additionalProperties: false, required: fields,
+    properties: Object.fromEntries(fields.map((f) => [f, NS])),
+  },
+});
+const EDUCATION_ARRAY = closed(["degree", "institution", "field", "startYear", "endYear", "score", "scoreType", "source"]);
+const WORK_ARRAY = closed(["title", "organization", "startDate", "endDate", "description", "source"]);
+const PROJECT_ARRAY = closed(["name", "role", "technologies", "description", "source"]);
+const TEST_ARRAY = closed(["test", "score", "date", "source"]);
+const NAMED_ARRAY = closed(["name", "detail", "source"]);
+
+export const STAGE_A_SCHEMA = {
+  name: "profiler_stage_a",
+  strict: true,
+  schema: {
+    type: "object", additionalProperties: false,
+    required: ["documentType", "summary", "education", "workExperience", "projects",
+      "testScores", "certifications", "achievements", "englishTest"],
+    properties: {
+      documentType: { type: "string", enum: [...DOCUMENT_TYPES] },
+      summary: { type: "string" },
+      education: EDUCATION_ARRAY,
+      workExperience: WORK_ARRAY,
+      projects: PROJECT_ARRAY,
+      testScores: TEST_ARRAY,
+      certifications: NAMED_ARRAY,
+      achievements: NAMED_ARRAY,
+      englishTest: {
+        anyOf: [
+          { type: "null" },
+          {
+            type: "object", additionalProperties: false,
+            required: ["test", "listening", "reading", "writing", "speaking", "overall"],
+            properties: {
+              test: { type: "string", enum: ["IELTS", "TOEFL", "PTE", "DUOLINGO", "OTHER"] },
+              listening: { anyOf: [{ type: "number" }, { type: "null" }] },
+              reading: { anyOf: [{ type: "number" }, { type: "null" }] },
+              writing: { anyOf: [{ type: "number" }, { type: "null" }] },
+              speaking: { anyOf: [{ type: "number" }, { type: "null" }] },
+              overall: { anyOf: [{ type: "number" }, { type: "null" }] },
+            },
+          },
+        ],
+      },
+    },
+  },
+} as const;
+
+// ---------- Stage B schema ----------
+
+export const STAGE_B_SCHEMA = {
+  name: "profiler_stage_b",
+  strict: true,
+  schema: {
+    type: "object", additionalProperties: false,
+    required: ["candidateProfile", "conflicts", "profileBrief", "suggestedQuestions"],
+    properties: {
+      candidateProfile: {
+        type: "object", additionalProperties: false,
+        required: ["name", "email", "phone", "education", "workExperience", "projects",
+          "testScores", "certifications", "achievements", "detectedTargetProgram"],
+        properties: {
+          name: { type: "string" },
+          email: { anyOf: [{ type: "string" }, { type: "null" }] },
+          phone: { anyOf: [{ type: "string" }, { type: "null" }] },
+          education: EDUCATION_ARRAY,
+          workExperience: WORK_ARRAY,
+          projects: PROJECT_ARRAY,
+          testScores: TEST_ARRAY,
+          certifications: NAMED_ARRAY,
+          achievements: NAMED_ARRAY,
+          detectedTargetProgram: { anyOf: [{ type: "string" }, { type: "null" }] },
+        },
+      },
+      conflicts: {
+        type: "array",
+        items: {
+          type: "object", additionalProperties: false,
+          required: ["field", "chosenValue", "chosenSource", "alternatives", "reason"],
+          properties: {
+            field: { type: "string" },
+            chosenValue: { type: "string" },
+            chosenSource: { type: "string" },
+            alternatives: {
+              type: "array",
+              items: {
+                type: "object", additionalProperties: false, required: ["value", "source"],
+                properties: { value: { type: "string" }, source: { type: "string" } },
+              },
+            },
+            reason: { type: "string" },
+          },
+        },
+      },
+      profileBrief: {
+        type: "object", additionalProperties: false,
+        required: ["executiveSummary", "strengths", "gapsAndRisks", "recommendedSopAngle"],
+        properties: {
+          executiveSummary: { type: "string" },
+          strengths: {
+            type: "array",
+            items: {
+              type: "object", additionalProperties: false, required: ["title", "detail"],
+              properties: { title: { type: "string" }, detail: { type: "string" } },
+            },
+          },
+          gapsAndRisks: {
+            type: "array",
+            items: {
+              type: "object", additionalProperties: false, required: ["title", "detail", "mitigation"],
+              properties: {
+                title: { type: "string" }, detail: { type: "string" }, mitigation: { type: "string" },
+              },
+            },
+          },
+          recommendedSopAngle: {
+            type: "object", additionalProperties: false,
+            required: ["openingHook", "narrativeArc", "careerGoals"],
+            properties: {
+              openingHook: { type: "string" },
+              narrativeArc: { type: "string" },
+              careerGoals: { type: "string" },
+            },
+          },
+        },
+      },
+      suggestedQuestions: {
+        type: "array",
+        items: {
+          type: "object", additionalProperties: false,
+          required: ["prompt", "helperText", "category", "required"],
+          properties: {
+            prompt: { type: "string" },
+            helperText: { anyOf: [{ type: "string" }, { type: "null" }] },
+            category: { type: "string" },
+            required: { type: "boolean" },
+          },
+        },
+      },
+    },
+  },
+} as const;
+
+// ---------- prompts ----------
+
+const STAGE_A_SYSTEM = `You extract verifiable facts from a single student document for an admissions profile.
+
+Classify the documentType, then extract ONLY facts visible in the document. Never invent data.
+
+Rules:
+- Fill every field; use null when the document doesn't show it. Set "source" to the file name.
+- englishTest: fill ONLY for IELTS/TOEFL/PTE/Duolingo score reports, with the exact sub-scores shown.
+- NEVER extract government or financial identifiers (passport numbers, Aadhaar, PAN, SSN, bank accounts) — omit them entirely.
+- summary: one sentence describing what this document is.`;
+
+const STAGE_B_SYSTEM = `You synthesize one admissions candidate profile from per-file extractions.
+
+SOURCE-OF-TRUTH HIERARCHY (apply to every disagreement):
+1. Official Transcript / Degree Certificate > Resume
+2. Official Experience / Relieving Letter > Resume
+3. Official IELTS / test report > Resume claims
+For every resolved disagreement add a conflicts[] entry {field, chosenValue, chosenSource, alternatives, reason}.
+
+- Never fabricate missing totals across partial semester marksheets — list the semesters present and flag that the cumulative CGPA is missing.
+- profileBrief: honest executiveSummary; strengths[] cards; gapsAndRisks[] each with practical mitigation advice; recommendedSopAngle {openingHook, narrativeArc, careerGoals}.
+- suggestedQuestions: between 4 and 7 short, student-friendly questions. Combine core SOP prompts (motivation for the field, why this program/university, short & long-term goals) with targeted questions triggered by specific findings (e.g. a timeline gap, their personal role in a standout project, a field switch). Category should describe the intent (Motivation, Goals, Gap Explanation, Project Depth, etc.).`;
+
+// ---------- OpenAI call ----------
+
+export interface AnalyzeUsage { inputTokens: number; outputTokens: number; }
+
+interface CallResult<T> { data: T | null; refusal: boolean; usage: AnalyzeUsage; }
+
+async function callResponses<T>(opts: {
+  client: OpenAI;
+  model: string;
+  system: string;
+  content: any[];
+  schema: any;
+  maxTokens: number;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}): Promise<CallResult<T>> {
+  const usage: AnalyzeUsage = { inputTokens: 0, outputTokens: 0 };
+  const res: any = await (opts.client as any).responses.create({
+    model: opts.model,
+    input: [
+      { role: "system", content: [{ type: "input_text", text: opts.system }] },
+      { role: "user", content: opts.content },
+    ],
+    text: { format: { type: "json_schema", name: opts.schema.name, strict: true, schema: opts.schema.schema } },
+    max_output_tokens: opts.maxTokens,
+  }, { signal: opts.signal, timeout: opts.timeoutMs ?? CALL_TIMEOUT_MS, maxRetries: 0 });
+
+  usage.inputTokens = res?.usage?.input_tokens ?? 0;
+  usage.outputTokens = res?.usage?.output_tokens ?? 0;
+
+  if (res?.status === "incomplete" && res?.incomplete_details?.reason === "max_output_tokens") {
+    return { data: null, refusal: false, usage };
+  }
+  // Refusal detection — output item type "refusal" or output_text refusal field.
+  const refusal = (res?.output ?? []).some((o: any) => o?.type === "refusal")
+    || (res?.output ?? []).some((o: any) => (o?.content ?? []).some((c: any) => c?.type === "refusal"));
+  if (refusal) return { data: null, refusal: true, usage };
+
+  const text = res?.output_text ?? "";
+  if (!text) return { data: null, refusal: false, usage };
+  try {
+    return { data: JSON.parse(text) as T, refusal: false, usage };
+  } catch {
+    return { data: null, refusal: false, usage };
+  }
+}
+
+// ---------- Stage A: per-file ----------
+
+export type FileKind = "text" | "docx" | "pdf" | "image";
+
+export function fileKind(fileName: string, mime: string): FileKind | null {
+  const ext = fileName.toLowerCase().split(".").pop() ?? "";
+  if (ext === "txt" || mime === "text/plain") return "text";
+  if (ext === "docx" || mime === "application/vnd.openxmlformats-officedocument.wordprocessingml.document") return "docx";
+  if (ext === "pdf" || mime === "application/pdf") return "pdf";
+  if (["jpg", "jpeg", "png", "webp"].includes(ext) || /^image\/(jpeg|png|webp)$/.test(mime)) return "image";
+  return null;
+}
+
+const MAGIC: [number[], FileKind][] = [
+  [[0x25, 0x50, 0x44, 0x46], "pdf"],                                    // %PDF
+  [[0x50, 0x4b, 0x03, 0x04], "docx"],                                   // PK zip (docx)
+  [[0x89, 0x50, 0x4e, 0x47], "image"],                                  // PNG
+  [[0xff, 0xd8, 0xff], "image"],                                        // JPEG
+  [[0x52, 0x49, 0x46, 0x46], "image"],                                  // RIFF (webp)
+];
+export function magicKind(buffer: Buffer): FileKind | null {
+  for (const [sig, kind] of MAGIC) {
+    if (buffer.length >= sig.length && sig.every((b, i) => buffer[i] === b)) return kind;
+  }
+  // plain text heuristic: no NUL bytes in first 4KB
+  if (!buffer.subarray(0, 4096).includes(0)) return "text";
+  return null;
+}
+
+export async function analyzeSingleFile(opts: {
+  fileName: string;
+  mime: string;
+  buffer: Buffer;
+  client: OpenAI;
+  model: string;
+  signal?: AbortSignal;
+}): Promise<{ result: FileResult; usage: AnalyzeUsage }> {
+  const { fileName, buffer, client } = opts;
+  const empty = { inputTokens: 0, outputTokens: 0 };
+
+  const declared = fileKind(fileName, opts.mime);
+  const detected = magicKind(buffer);
+  if (!declared || (detected && detected !== declared && !(declared === "docx" && detected === "docx"))) {
+    return {
+      result: {
+        fileName, documentType: null, status: "warning",
+        warning: !declared ? "Unsupported file type — skipped." : "File content doesn't match its extension — skipped.",
+      },
+      usage: empty,
+    };
+  }
+
+  try {
+    let content: any[];
+    if (declared === "text" || declared === "docx") {
+      const raw = declared === "docx" ? await extractDocxText(buffer) : buffer.toString("utf8");
+      const text = redactSensitiveIds(raw).slice(0, MAX_TEXT_CHARS);
+      if (!text.trim()) {
+        return { result: { fileName, documentType: null, status: "warning", warning: "No readable text found." }, usage: empty };
+      }
+      content = [{ type: "input_text", text: `FILE NAME: ${fileName}\n\nDOCUMENT TEXT:\n${text}` }];
+    } else if (declared === "pdf") {
+      content = [{
+        type: "input_file",
+        filename: fileName,
+        file_data: `data:${opts.mime || "application/pdf"};base64,${buffer.toString("base64")}`,
+      }];
+    } else {
+      content = [{
+        type: "input_image",
+        image_url: `data:${opts.mime || "image/jpeg"};base64,${buffer.toString("base64")}`,
+        detail: "high",
+      }];
+    }
+
+    const res = await callResponses<FileExtraction>({
+      client, model: opts.model, system: STAGE_A_SYSTEM, content,
+      schema: STAGE_A_SCHEMA, maxTokens: STAGE_A_MODEL_TOKENS, signal: opts.signal,
+    });
+    if (res.refusal) {
+      return { result: { fileName, documentType: null, status: "warning", warning: "The AI declined to read this document — check it isn't sensitive or corrupted." }, usage: res.usage };
+    }
+    if (!res.data) {
+      return { result: { fileName, documentType: null, status: "warning", warning: "Couldn't extract readable content from this file." }, usage: res.usage };
+    }
+    return {
+      result: { fileName, documentType: res.data.documentType, status: "ok", extraction: res.data },
+      usage: res.usage,
+    };
+  } catch (e: any) {
+    const timedOut = opts.signal?.aborted || /timeout|timed out|abort/i.test(String(e?.name ?? "") + String(e?.message ?? ""));
+    return {
+      result: {
+        fileName, documentType: null, status: "failed",
+        warning: timedOut
+          ? "Reading this file took too long — try re-uploading it on its own."
+          : "Couldn't read this file — check it isn't password-protected or damaged.",
+      },
+      usage: empty,
+    };
+  }
+}
+
+/** Run stage A over all files with bounded concurrency. */
+export async function analyzeFiles(opts: {
+  files: { fileName: string; mime: string; buffer: Buffer }[];
+  client: OpenAI;
+  model: string;
+  signal?: AbortSignal;
+  concurrency?: number;
+}): Promise<{ results: FileResult[]; usage: AnalyzeUsage }> {
+  const results: FileResult[] = new Array(opts.files.length);
+  const usage: AnalyzeUsage = { inputTokens: 0, outputTokens: 0 };
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < opts.files.length && !opts.signal?.aborted) {
+      const i = cursor++;
+      const f = opts.files[i];
+      const r = await analyzeSingleFile({
+        fileName: f.fileName, mime: f.mime, buffer: f.buffer,
+        client: opts.client, model: opts.model, signal: opts.signal,
+      });
+      usage.inputTokens += r.usage.inputTokens;
+      usage.outputTokens += r.usage.outputTokens;
+      results[i] = r.result;
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(opts.concurrency ?? ANALYZE_CONCURRENCY, opts.files.length) }, worker),
+  );
+  // Files never started because the time budget ran out.
+  opts.files.forEach((f, i) => {
+    results[i] ??= {
+      fileName: f.fileName, documentType: null, status: "warning",
+      warning: "Skipped — the analysis ran out of time. Re-upload this file in a smaller batch.",
+    };
+  });
+  return { results, usage };
+}
+
+// ---------- Stage B: synthesis ----------
+
+export async function synthesizeProfile(opts: {
+  fileResults: FileResult[];
+  targetUniversity?: string | null;
+  targetProgram?: string | null;
+  degreeLevel?: string | null;
+  client: OpenAI;
+  model: string;
+  signal?: AbortSignal;
+}): Promise<{ synthesis: AnalysisSynthesis | null; refusal: boolean; usage: AnalyzeUsage }> {
+  const extracted = opts.fileResults
+    .filter((f) => f.status === "ok" && f.extraction)
+    .map((f) => ({
+      fileName: f.fileName,
+      documentType: f.documentType,
+      extraction: f.extraction,
+    }));
+  if (!extracted.length) {
+    return { synthesis: null, refusal: false, usage: { inputTokens: 0, outputTokens: 0 } };
+  }
+  const res = await callResponses<AnalysisSynthesis>({
+    client: opts.client, model: opts.model, system: STAGE_B_SYSTEM,
+    content: [{
+      type: "input_text",
+      text: JSON.stringify({
+        targetUniversity: opts.targetUniversity ?? null,
+        targetProgram: opts.targetProgram ?? null,
+        degreeLevel: opts.degreeLevel ?? null,
+        documents: extracted,
+      }),
+    }],
+    schema: STAGE_B_SCHEMA, maxTokens: STAGE_B_MODEL_TOKENS, signal: opts.signal,
+    timeoutMs: STAGE_B_TIMEOUT_MS,
+  });
+  return { synthesis: res.data, refusal: res.refusal, usage: res.usage };
+}

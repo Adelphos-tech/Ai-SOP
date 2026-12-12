@@ -1,0 +1,99 @@
+// ============================================================
+// GET / PATCH / DELETE /api/profiler/profiles/[id]
+// ============================================================
+import { NextRequest } from "next/server";
+import { AuthError, authErrorResponse } from "@/lib/auth/consultant-session";
+import { jsonNoStore, requireUser } from "@/lib/auth/rbac";
+import {
+  deleteProfilerProfile, getProfilerProfile, updateProfilerProfile,
+} from "@/lib/profiler/profiler-store";
+import { computeEnglishCalibration, MANUAL_OVERRIDE_VALUES } from "@/lib/profiler/ielts-calibration";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+type Params = { params: Promise<{ id: string }> };
+
+export async function GET(request: NextRequest, { params }: Params) {
+  try {
+    await requireUser(request);
+    const { id } = await params;
+    const profile = await getProfilerProfile(id);
+    if (!profile) return jsonNoStore({ error: "Profile not found.", code: "NOT_FOUND" }, { status: 404 });
+    return jsonNoStore({ profile });
+  } catch (error: any) {
+    if (error instanceof AuthError) return authErrorResponse(error);
+    console.error("profiler get error:", error);
+    return jsonNoStore({ error: "Failed to load profile.", code: "GET_ERROR" }, { status: 500 });
+  }
+}
+
+export async function PATCH(request: NextRequest, { params }: Params) {
+  try {
+    await requireUser(request);
+    const { id } = await params;
+    const existing = await getProfilerProfile(id);
+    if (!existing) return jsonNoStore({ error: "Profile not found.", code: "NOT_FOUND" }, { status: 404 });
+
+    const body = await request.json().catch(() => null);
+    if (!body || typeof body !== "object") {
+      return jsonNoStore({ error: "Expected a JSON body.", code: "BAD_REQUEST" }, { status: 400 });
+    }
+
+    const patch: Parameters<typeof updateProfilerProfile>[1] = {};
+    if (typeof body.candidateName === "string" && body.candidateName.trim()) {
+      patch.candidateName = body.candidateName.trim();
+    }
+    if (body.targetUniversity !== undefined) patch.targetUniversity = body.targetUniversity || null;
+    if (body.targetProgram !== undefined) patch.targetProgram = body.targetProgram || null;
+    if (body.degreeLevel !== undefined) patch.degreeLevel = body.degreeLevel || null;
+    if (body.profile !== undefined && typeof body.profile === "object") patch.profile = body.profile;
+    if (Array.isArray(body.questions)) {
+      const clean = body.questions.filter(
+        (q: any) => q && typeof q.id === "string" && typeof q.prompt === "string" && q.prompt.trim(),
+      );
+      patch.questions = clean.map((q: any) => ({
+        id: q.id,
+        prompt: q.prompt.trim(),
+        helperText: typeof q.helperText === "string" ? q.helperText : null,
+        category: typeof q.category === "string" && q.category ? q.category : "Custom",
+        source: ["ai", "default", "counselor"].includes(q.source) ? q.source : "counselor",
+        required: q.required === true,
+      }));
+    }
+
+    // Manual IELTS override → recompute the calibration server-side.
+    if (body.manualOverride !== undefined) {
+      const ov = MANUAL_OVERRIDE_VALUES.includes(body.manualOverride) ? body.manualOverride : "Auto";
+      patch.englishCalibration = computeEnglishCalibration({
+        subScores: existing.englishCalibration?.subScores ?? null,
+        manualOverride: ov,
+      });
+    }
+
+    if (!Object.keys(patch).length) {
+      return jsonNoStore({ error: "Nothing to update.", code: "EMPTY_PATCH" }, { status: 400 });
+    }
+    const ok = await updateProfilerProfile(id, patch);
+    if (!ok) return jsonNoStore({ error: "Failed to save changes.", code: "UPDATE_FAILED" }, { status: 500 });
+    return jsonNoStore({ profile: await getProfilerProfile(id) });
+  } catch (error: any) {
+    if (error instanceof AuthError) return authErrorResponse(error);
+    console.error("profiler patch error:", error);
+    return jsonNoStore({ error: "Failed to save changes.", code: "PATCH_ERROR" }, { status: 500 });
+  }
+}
+
+export async function DELETE(request: NextRequest, { params }: Params) {
+  try {
+    await requireUser(request);
+    const { id } = await params;
+    const ok = await deleteProfilerProfile(id);
+    if (!ok) return jsonNoStore({ error: "Profile not found.", code: "NOT_FOUND" }, { status: 404 });
+    return jsonNoStore({ ok: true });
+  } catch (error: any) {
+    if (error instanceof AuthError) return authErrorResponse(error);
+    console.error("profiler delete error:", error);
+    return jsonNoStore({ error: "Failed to delete profile.", code: "DELETE_ERROR" }, { status: 500 });
+  }
+}
