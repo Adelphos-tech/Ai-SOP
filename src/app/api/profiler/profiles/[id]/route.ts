@@ -86,10 +86,16 @@ export async function PATCH(request: NextRequest, { params }: Params) {
 
 export async function DELETE(request: NextRequest, { params }: Params) {
   try {
-    await requireUser(request);
+    const consultant = await requireUser(request);
     const { id } = await params;
-    const ok = await deleteProfilerProfile(id);
-    if (!ok) return jsonNoStore({ error: "Profile not found.", code: "NOT_FOUND" }, { status: 404 });
+    const existing = await getProfilerProfile(id);
+    if (!existing) return jsonNoStore({ error: "Profile not found.", code: "NOT_FOUND" }, { status: 404 });
+    // Only the profile's creator or an admin may delete; list/read/edit
+    // stay shared across all logged-in consultants.
+    if (existing.createdByConsultantId !== consultant.id && consultant.role !== "ADMIN") {
+      return jsonNoStore({ error: "Only the profile's creator or an administrator can delete it.", code: "FORBIDDEN" }, { status: 403 });
+    }
+    await deleteProfilerProfile(id);
     return jsonNoStore({ ok: true });
   } catch (error: any) {
     if (error instanceof AuthError) return authErrorResponse(error);

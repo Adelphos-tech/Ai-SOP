@@ -31,22 +31,28 @@ async function check(name: string, fn: () => void | Promise<void>) {
 // ---------- auth fixture (mirrors admin-users.test.ts) ----------
 const now = Date.now();
 const COUNSELOR = { id: "c-1", email: "kai@dvivid.test", name: "Kai Counselor", role: "CONSULTANT", organization_id: null, is_active: 1 };
+const OTHER = { id: "c-2", email: "other@dvivid.test", name: "Other Counselor", role: "CONSULTANT", organization_id: null, is_active: 1 };
+const ADMIN = { id: "a-1", email: "admin@dvivid.test", name: "Site Admin", role: "ADMIN", organization_id: null, is_active: 1 };
 const TOKEN = "7".repeat(64);
+const OTHER_TOKEN = "8".repeat(64);
+const ADMIN_TOKEN = "9".repeat(64);
 const tokenHash = (t: string) => createHash("sha256").update(t).digest("hex");
 function seedDb() {
   globalThis.__MOCK_DB = {
-    consultants: { [COUNSELOR.id]: { ...COUNSELOR, password_hash: "x", created_at: new Date(), updated_at: new Date() } },
+    consultants: Object.fromEntries([COUNSELOR, OTHER, ADMIN].map(c => [c.id, { ...c, password_hash: "x", created_at: new Date(), updated_at: new Date() }])),
     sessionRows: {},
     profilerProfiles: {},
   } as any;
-  (globalThis.__MOCK_DB as any).sessionRows[tokenHash(TOKEN)] = {
-    session_id: "sess-1", expires_at: new Date(now + 3600_000),
-    consultant_id: COUNSELOR.id, email: COUNSELOR.email, name: COUNSELOR.name,
-    role: COUNSELOR.role, organization_id: null, is_active: 1,
-  };
+  for (const [tok, c] of [[TOKEN, COUNSELOR], [OTHER_TOKEN, OTHER], [ADMIN_TOKEN, ADMIN]] as const) {
+    (globalThis.__MOCK_DB as any).sessionRows[tokenHash(tok)] = {
+      session_id: `sess-${tok.slice(0, 1)}`, expires_at: new Date(now + 3600_000),
+      consultant_id: c.id, email: c.email, name: c.name,
+      role: c.role, organization_id: null, is_active: 1,
+    };
+  }
 }
 const req = (path: string, init: RequestInit = {}) => new NextRequest(`http://localhost${path}`, init);
-const authed = (init: RequestInit = {}) => ({ ...init, headers: { ...(init.headers || {}), cookie: `dvivid_session=${TOKEN}` } });
+const authed = (init: RequestInit = {}, token = TOKEN) => ({ ...init, headers: { ...(init.headers || {}), cookie: `dvivid_session=${token}` } });
 const params = (id: string) => ({ params: Promise.resolve({ id }) });
 const json = (b: any): RequestInit => ({ method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(b) });
 
@@ -332,11 +338,32 @@ async function main() {
     const res = await patchProfile(req("/api/profiler/profiles/nope", authed(json({ candidateName: "x" }))), params("nope"));
     assert.equal(res.status, 404);
   });
+  await check("DELETE by a non-creator counselor → 403", async () => {
+    const foreign = await createProfilerProfile({
+      createdByConsultantId: COUNSELOR.id, candidateName: "Foreign",
+      profile: {}, brief: {}, englishCalibration: computeEnglishCalibration({}), questions: [],
+    });
+    const res = await deleteProfile(req(`/api/profiler/profiles/${foreign.id}`, authed({}, OTHER_TOKEN)), params(foreign.id));
+    assert.equal(res.status, 403);
+    assert.notEqual(await getProfilerProfile(foreign.id), null, "profile must survive a forbidden delete");
+  });
+  await check("DELETE by admin on someone else's profile → 200", async () => {
+    const foreign = await createProfilerProfile({
+      createdByConsultantId: OTHER.id, candidateName: "Other's",
+      profile: {}, brief: {}, englishCalibration: computeEnglishCalibration({}), questions: [],
+    });
+    const res = await deleteProfile(req(`/api/profiler/profiles/${foreign.id}`, authed({}, ADMIN_TOKEN)), params(foreign.id));
+    assert.equal(res.status, 200);
+    assert.equal(await getProfilerProfile(foreign.id), null);
+  });
   await check("DELETE removes the profile", async () => {
     const res = await deleteProfile(req(`/api/profiler/profiles/${seeded.id}`, authed()), params(seeded.id));
     assert.equal(res.status, 200);
     assert.equal(await getProfilerProfile(seeded.id), null);
-    assert.equal((await listProfilerProfiles()).length, 0);
+    // "Foreign" from the 403 test intentionally survives — only it remains.
+    const left = await listProfilerProfiles();
+    assert.equal(left.length, 1);
+    assert.equal(left[0].candidateName, "Foreign");
   });
 
   console.log(`\n${pass} passed, ${fail} failed`);
