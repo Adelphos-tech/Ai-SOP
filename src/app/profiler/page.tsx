@@ -11,6 +11,9 @@ import {
   PageContainer, PageHeader, PrimaryButton, SecondaryButton,
   LoadingRows, ErrorState, EmptyState,
 } from "@/components/ui";
+import {
+  validateProfilerFiles, type ProfilerFileRejection,
+} from "@/lib/profiler/file-validation";
 
 interface ProfileRow {
   id: string;
@@ -51,6 +54,23 @@ function StatusBadgePill({ status }: { status: string }) {
 
 const ACCEPT = ".pdf,.docx,.txt,.jpg,.jpeg,.png,.webp";
 
+type FileStatus = "pending" | "reading" | "done" | "warning";
+const FILE_STATUS_LABEL: Record<FileStatus, string> = {
+  pending: "Pending", reading: "Reading…", done: "Done", warning: "Warning",
+};
+const FILE_STATUS_TONE: Record<FileStatus, string> = {
+  pending: "bg-dvivid-surface-alt text-dvivid-text-muted",
+  reading: "bg-dvivid-primary-light text-dvivid-primary",
+  done: "bg-dvivid-success-light text-dvivid-success",
+  warning: "bg-dvivid-warning-light text-dvivid-warning",
+};
+
+function formatElapsed(totalSec: number): string {
+  const m = Math.floor(totalSec / 60);
+  const s = totalSec % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
 export default function ProfilerPage() {
   const router = useRouter();
   const [profiles, setProfiles] = useState<ProfileRow[]>([]);
@@ -60,11 +80,16 @@ export default function ProfilerPage() {
 
   const [uploadOpen, setUploadOpen] = useState(false);
   const [picked, setPicked] = useState<File[]>([]);
+  const [fileIssues, setFileIssues] = useState<ProfilerFileRejection[]>([]);
   const [dragging, setDragging] = useState(false);
   const [uni, setUni] = useState("");
   const [prog, setProg] = useState("");
   const [degree, setDegree] = useState("");
-  const [phase, setPhase] = useState<"" | "uploading" | "reading" | "building">("");
+  const [running, setRunning] = useState(false);
+  const [elapsed, setElapsed] = useState(0);
+  const [fileStates, setFileStates] = useState<FileStatus[]>([]);
+  const [fileWarnings, setFileWarnings] = useState<Record<number, string>>({});
+  const [synthState, setSynthState] = useState<"pending" | "active" | "done">("pending");
   const [analyzeError, setAnalyzeError] = useState("");
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -81,40 +106,101 @@ export default function ProfilerPage() {
   }, []);
   useEffect(() => { load(search); }, [search, load]);
 
-  const addFiles = (list: FileList | null) => {
+  // Elapsed timer while analysis runs.
+  useEffect(() => {
+    if (!running) return;
+    const t = setInterval(() => setElapsed(s => s + 1), 1000);
+    return () => clearInterval(t);
+  }, [running]);
+
+  // Warn before losing an in-flight analysis to a refresh/close.
+  useEffect(() => {
+    if (!running) return;
+    const handler = (e: BeforeUnloadEvent) => { e.preventDefault(); e.returnValue = ""; };
+    window.addEventListener("beforeunload", handler);
+    return () => window.removeEventListener("beforeunload", handler);
+  }, [running]);
+
+  const addFiles = (list: FileList | File[] | null) => {
     if (!list?.length) return;
-    setPicked(prev => {
-      const names = new Set(prev.map(f => f.name));
-      const next = [...prev];
-      for (const f of Array.from(list)) if (!names.has(f.name)) next.push(f);
-      return next.slice(0, 15);
+    const incoming = Array.from(list);
+    const { accepted, rejections } = validateProfilerFiles(incoming, picked);
+    const stagedNames = new Set(picked.map(f => f.name));
+    const fresh = accepted.filter(f => {
+      if (stagedNames.has(f.name)) {
+        rejections.push({ fileName: f.name, reason: "is already in the list" });
+        return false;
+      }
+      stagedNames.add(f.name);
+      return true;
     });
+    if (fresh.length) setPicked(prev => [...prev, ...fresh]);
+    if (rejections.length) setFileIssues(prev => [...prev, ...rejections]);
+    if (fresh.length) setAnalyzeError("");
+  };
+
+  const markFile = (index: number | undefined, status: FileStatus, warning?: string) => {
+    if (index == null) return;
+    setFileStates(prev => { const next = [...prev]; next[index] = status; return next; });
+    if (warning) setFileWarnings(prev => ({ ...prev, [index]: warning }));
   };
 
   async function analyze() {
-    if (!picked.length) return;
-    setAnalyzeError(""); setPhase("uploading");
+    if (!picked.length || running) return;
+    setAnalyzeError("");
+    setRunning(true); setElapsed(0);
+    setFileStates(picked.map(() => "pending"));
+    setFileWarnings({});
+    setSynthState("pending");
     const form = new FormData();
     picked.forEach(f => form.append("files", f));
     if (uni.trim()) form.append("targetUniversity", uni.trim());
     if (prog.trim()) form.append("targetProgram", prog.trim());
     if (degree.trim()) form.append("degreeLevel", degree.trim());
-    const t1 = setTimeout(() => setPhase("reading"), 1500);
-    const t2 = setTimeout(() => setPhase("building"), 8000);
     try {
-      const res = await fetch("/api/profiler/analyze", { method: "POST", body: form });
+      const res = await fetch("/api/profiler/analyze", {
+        method: "POST",
+        headers: { Accept: "application/x-ndjson" },
+        body: form,
+      });
+      const contentType = res.headers.get("content-type") ?? "";
+      if (contentType.includes("application/x-ndjson") && res.body) {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        let doneId: string | null = null;
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let nl: number;
+          while ((nl = buffer.indexOf("\n")) >= 0) {
+            const line = buffer.slice(0, nl).trim();
+            buffer = buffer.slice(nl + 1);
+            if (!line) continue;
+            let ev: any;
+            try { ev = JSON.parse(line); } catch { continue; }
+            if (ev.type === "file_start") markFile(ev.index, "reading");
+            else if (ev.type === "file_done") markFile(ev.index, "done");
+            else if (ev.type === "file_warning") markFile(ev.index, "warning", ev.warning);
+            else if (ev.type === "synthesizing") setSynthState("active");
+            else if (ev.type === "complete") { setSynthState("done"); doneId = ev.profileId; }
+            else if (ev.type === "error") throw new Error(ev.error || "Analysis failed. Please try again.");
+          }
+        }
+        if (doneId) { router.push(`/profiler/${doneId}`); return; }
+        throw new Error("The connection was interrupted before analysis finished — please try again.");
+      }
+      // Plain JSON path (validation errors, or older server builds).
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || "Analysis failed. Please try again.");
       router.push(`/profiler/${data.profile.id}`);
+      return;
     } catch (e: any) {
       setAnalyzeError(e?.message ?? "Analysis failed. Please try again.");
-      setPhase("");
-    } finally { clearTimeout(t1); clearTimeout(t2); }
+      setRunning(false);
+    }
   }
-
-  const phaseText = phase === "uploading" ? "Uploading documents…"
-    : phase === "reading" ? "Reading documents…"
-    : phase === "building" ? "Building profile & questions…" : "";
 
   return (
     <PageContainer>
@@ -130,17 +216,30 @@ export default function ProfilerPage() {
             onDragOver={e => { e.preventDefault(); setDragging(true); }}
             onDragLeave={() => setDragging(false)}
             onDrop={e => { e.preventDefault(); setDragging(false); addFiles(e.dataTransfer.files); }}
-            onClick={() => inputRef.current?.click()}
+            onClick={() => { if (!running) inputRef.current?.click(); }}
             className={`border-2 border-dashed rounded-card px-6 py-8 text-center cursor-pointer transition-colors ${dragging ? "border-dvivid-primary bg-dvivid-primary-light/40" : "border-dvivid-border hover:border-dvivid-primary/60"}`}
             role="button" aria-label="Drop documents here or click to browse"
           >
             <input ref={inputRef} type="file" multiple accept={ACCEPT} className="hidden"
               onChange={e => { addFiles(e.target.files); e.target.value = ""; }} />
             <p className="text-sm font-medium text-dvivid-text-primary">Drop transcripts, resume, IELTS report, certificates here</p>
-            <p className="text-xs text-dvivid-text-muted mt-1">or click to browse — PDF, DOCX, TXT, JPG, PNG, WEBP · up to 15 files · 10 MB each</p>
+            <p className="text-xs text-dvivid-text-muted mt-1">or click to browse — PDF, DOCX, TXT, JPG, PNG, WEBP · up to 15 files · 10 MB each · 35 MB total</p>
           </div>
 
-          {picked.length > 0 && (
+          {fileIssues.length > 0 && (
+            <div className="mt-3 rounded-input border border-dvivid-error/30 bg-dvivid-error-light/50 px-3 py-2" role="alert">
+              <p className="text-xs font-medium text-dvivid-error mb-1">{fileIssues.length} file{fileIssues.length === 1 ? "" : "s"} couldn't be added:</p>
+              <ul className="space-y-0.5">
+                {fileIssues.map((r, i) => (
+                  <li key={r.fileName + i} className="text-xs text-dvivid-error">
+                    <span className="font-medium">{r.fileName}</span> {r.reason}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {picked.length > 0 && !running && (
             <ul className="mt-3 space-y-1">
               {picked.map((f, i) => (
                 <li key={f.name + i} className="flex items-center justify-between text-xs text-dvivid-text-secondary bg-dvivid-surface-alt rounded px-3 py-1.5">
@@ -153,27 +252,58 @@ export default function ProfilerPage() {
           )}
 
           <div className="grid sm:grid-cols-3 gap-3 mt-4">
-            <input value={uni} onChange={e => setUni(e.target.value)} placeholder="Target university (optional)"
-              className="px-3 py-2 border border-dvivid-border rounded-input text-sm focus:outline-none focus:shadow-focus" />
-            <input value={prog} onChange={e => setProg(e.target.value)} placeholder="Target program (optional)"
-              className="px-3 py-2 border border-dvivid-border rounded-input text-sm focus:outline-none focus:shadow-focus" />
-            <input value={degree} onChange={e => setDegree(e.target.value)} placeholder="Degree level (optional)"
-              className="px-3 py-2 border border-dvivid-border rounded-input text-sm focus:outline-none focus:shadow-focus" />
+            <input value={uni} onChange={e => setUni(e.target.value)} placeholder="Target university (optional)" disabled={running}
+              className="px-3 py-2 border border-dvivid-border rounded-input text-sm focus:outline-none focus:shadow-focus disabled:opacity-60" />
+            <input value={prog} onChange={e => setProg(e.target.value)} placeholder="Target program (optional)" disabled={running}
+              className="px-3 py-2 border border-dvivid-border rounded-input text-sm focus:outline-none focus:shadow-focus disabled:opacity-60" />
+            <input value={degree} onChange={e => setDegree(e.target.value)} placeholder="Degree level (optional)" disabled={running}
+              className="px-3 py-2 border border-dvivid-border rounded-input text-sm focus:outline-none focus:shadow-focus disabled:opacity-60" />
           </div>
 
-          {phase && (
-            <div className="mt-4 flex items-center gap-2 text-sm text-dvivid-primary" role="status">
-              <span className="inline-block h-4 w-4 border-2 border-dvivid-primary border-t-transparent rounded-full animate-spin" />
-              {phaseText}
+          {running && (
+            <div className="mt-4 rounded-card border border-dvivid-primary/30 bg-dvivid-primary-light/20 p-4" role="status" aria-live="polite">
+              <div className="flex items-center gap-2 text-sm font-medium text-dvivid-primary">
+                <span className="inline-block h-4 w-4 border-2 border-dvivid-primary border-t-transparent rounded-full animate-spin" />
+                Analyzing documents… <span className="tabular-nums text-dvivid-text-secondary">{formatElapsed(elapsed)}</span>
+              </div>
+              <p className="mt-1 text-xs text-dvivid-text-muted">Reading scanned PDFs typically takes 1–3 minutes — you can keep this tab open.</p>
+              <ul className="mt-3 space-y-1">
+                {picked.map((f, i) => (
+                  <li key={f.name + i} className="flex items-center justify-between text-xs">
+                    <span className="truncate text-dvivid-text-secondary">
+                      {f.name}
+                      {fileWarnings[i] && <span className="text-dvivid-warning"> — {fileWarnings[i]}</span>}
+                    </span>
+                    <span className={`ml-3 shrink-0 inline-flex px-2 py-0.5 rounded-full text-[11px] font-medium ${FILE_STATUS_TONE[fileStates[i] ?? "pending"]}`}>
+                      {FILE_STATUS_LABEL[fileStates[i] ?? "pending"]}
+                    </span>
+                  </li>
+                ))}
+                <li className="flex items-center justify-between text-xs pt-1 border-t border-dvivid-primary/20">
+                  <span className="text-dvivid-text-secondary font-medium">Synthesizing profile &amp; questions</span>
+                  <span className={`ml-3 shrink-0 inline-flex px-2 py-0.5 rounded-full text-[11px] font-medium ${synthState === "done" ? "bg-dvivid-success-light text-dvivid-success" : synthState === "active" ? "bg-dvivid-primary-light text-dvivid-primary" : "bg-dvivid-surface-alt text-dvivid-text-muted"}`}>
+                    {synthState === "done" ? "Done" : synthState === "active" ? "Working…" : "Pending"}
+                  </span>
+                </li>
+              </ul>
             </div>
           )}
-          {analyzeError && <p className="mt-3 text-sm text-dvivid-error">{analyzeError}</p>}
 
-          <div className="mt-4 flex gap-3">
-            <PrimaryButton onClick={analyze} disabled={!picked.length || !!phase}>
-              {phase ? "Analyzing…" : `Analyze ${picked.length || ""} document${picked.length === 1 ? "" : "s"}`}
+          {analyzeError && (
+            <div className="mt-3 flex items-center justify-between gap-3 rounded-input border border-dvivid-error/30 bg-dvivid-error-light/50 px-3 py-2" role="alert">
+              <p className="text-sm text-dvivid-error">{analyzeError}</p>
+              <SecondaryButton onClick={analyze}>Try again</SecondaryButton>
+            </div>
+          )}
+
+          <div className="mt-4 flex items-center gap-3">
+            <PrimaryButton onClick={analyze} disabled={!picked.length || running}>
+              {running ? "Analyzing…" : `Analyze ${picked.length || ""} document${picked.length === 1 ? "" : "s"}`}
             </PrimaryButton>
-            <SecondaryButton onClick={() => { setUploadOpen(false); setPicked([]); setAnalyzeError(""); }}>Cancel</SecondaryButton>
+            <SecondaryButton disabled={running} onClick={() => { setUploadOpen(false); setPicked([]); setFileIssues([]); setAnalyzeError(""); }}>Cancel</SecondaryButton>
+            {!picked.length && !running && (
+              <span className="text-xs text-dvivid-text-muted">Add at least 1 document above to enable analysis.</span>
+            )}
           </div>
         </div>
       )}

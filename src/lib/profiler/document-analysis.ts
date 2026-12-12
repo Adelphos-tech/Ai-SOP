@@ -17,6 +17,17 @@ import type OpenAI from "openai";
 import type { EnglishSubScores } from "./ielts-calibration";
 
 export const profilerModel = () => process.env.OPENAI_MODEL_PROFILER || "gpt-6.1-sol";
+/** Stage A per-file extraction can run on a cheaper/faster model via env; Stage B keeps profilerModel(). */
+export const profilerExtractModel = () => process.env.OPENAI_MODEL_PROFILER_EXTRACT || profilerModel();
+
+export interface AnalyzeProgressEvent {
+  type: "file_start" | "file_done" | "file_warning" | "synthesizing";
+  index?: number;
+  fileName?: string;
+  classification?: string | null;
+  warning?: string;
+}
+export type AnalyzeProgress = (event: AnalyzeProgressEvent) => void;
 
 const STAGE_A_MODEL_TOKENS = 4000;
 const STAGE_B_MODEL_TOKENS = 8000;
@@ -438,6 +449,7 @@ export async function analyzeFiles(opts: {
   model: string;
   signal?: AbortSignal;
   concurrency?: number;
+  onProgress?: AnalyzeProgress;
 }): Promise<{ results: FileResult[]; usage: AnalyzeUsage }> {
   const results: FileResult[] = new Array(opts.files.length);
   const usage: AnalyzeUsage = { inputTokens: 0, outputTokens: 0 };
@@ -446,6 +458,7 @@ export async function analyzeFiles(opts: {
     while (cursor < opts.files.length && !opts.signal?.aborted) {
       const i = cursor++;
       const f = opts.files[i];
+      opts.onProgress?.({ type: "file_start", index: i, fileName: f.fileName });
       const r = await analyzeSingleFile({
         fileName: f.fileName, mime: f.mime, buffer: f.buffer,
         client: opts.client, model: opts.model, signal: opts.signal,
@@ -453,6 +466,12 @@ export async function analyzeFiles(opts: {
       usage.inputTokens += r.usage.inputTokens;
       usage.outputTokens += r.usage.outputTokens;
       results[i] = r.result;
+      opts.onProgress?.({
+        type: r.result.status === "ok" ? "file_done" : "file_warning",
+        index: i, fileName: f.fileName,
+        classification: r.result.documentType,
+        warning: r.result.warning,
+      });
     }
   };
   await Promise.all(

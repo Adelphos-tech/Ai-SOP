@@ -20,6 +20,7 @@ import {
   fileKind, magicKind, STAGE_A_SCHEMA, STAGE_B_SCHEMA, type FileResult,
 } from "../src/lib/profiler/document-analysis";
 import { createProfilerProfile, getProfilerProfile, listProfilerProfiles } from "../src/lib/profiler/profiler-store";
+import { validateProfilerFiles } from "../src/lib/profiler/file-validation";
 import { getOpenAIClient } from "../src/lib/ai/openai-client";
 
 let pass = 0, fail = 0;
@@ -270,6 +271,89 @@ async function main() {
     assert.equal(filesApiCalls, 0, "PDFs go inline — no temporary file_id may be created");
     // cleanup so later list assertions start empty
     await deleteProfile(req(`/api/profiler/profiles/${profile.id}`, authed()), params(profile.id));
+  });
+
+  await check("analyze streams NDJSON progress: file events → synthesizing → complete with profileId", async () => {
+    const client: any = getOpenAIClient();
+    let call = 0;
+    client.responses = { create: async () => {
+      call++;
+      const text = call <= 2 ? extraction() : JSON.stringify({
+        candidateProfile: { name: "Streamed Candidate", email: null, phone: null, education: [], workExperience: [], projects: [], testScores: [], certifications: [], achievements: [], detectedTargetProgram: null },
+        conflicts: [], profileBrief: { executiveSummary: "s", strengths: [], gapsAndRisks: [], recommendedSopAngle: { openingHook: "h", narrativeArc: "a", careerGoals: "g" } },
+        suggestedQuestions: [{ prompt: "Q1", helperText: null, category: "Motivation", required: true }],
+      });
+      return { status: "completed", output: [], output_text: text, usage: { input_tokens: 1, output_tokens: 1 } };
+    } };
+    const form = new FormData();
+    form.append("files", new File(["transcript"], "a.txt", { type: "text/plain" }));
+    form.append("files", new File(["resume"], "b.txt", { type: "text/plain" }));
+    const res = await analyze(req("/api/profiler/analyze", authed({
+      method: "POST", body: form, headers: { Accept: "application/x-ndjson" },
+    })));
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get("content-type") ?? "", /application\/x-ndjson/);
+    assert.equal(res.headers.get("x-accel-buffering"), "no");
+    const raw = await res.text();
+    const events = raw.split("\n").filter(Boolean).map((l) => JSON.parse(l));
+    const types = events.map((e: any) => e.type);
+    assert.equal(types.filter((t: string) => t === "file_start").length, 2);
+    assert.equal(types.filter((t: string) => t === "file_done").length, 2);
+    assert.ok(types.includes("synthesizing"));
+    const complete = events.find((e: any) => e.type === "complete");
+    assert.ok(complete?.profileId, "complete event carries the saved profile id");
+    assert.equal(complete.candidateName, "Streamed Candidate");
+    // Order: every file event precedes synthesizing, which precedes complete.
+    assert.ok(types.lastIndexOf("file_done") < types.indexOf("synthesizing"));
+    assert.ok(types.indexOf("synthesizing") < types.indexOf("complete"));
+    const saved = await getProfilerProfile(complete.profileId);
+    assert.ok(saved, "streamed analysis still persisted the profile");
+    await deleteProfile(req(`/api/profiler/profiles/${complete.profileId}`, authed()), params(complete.profileId));
+  });
+
+  await check("analyze stream emits error event (not a hang) when nothing is readable", async () => {
+    const client: any = getOpenAIClient();
+    client.responses = { create: async () => ({ status: "completed", output: [], output_text: extraction(), usage: {} }) };
+    const form = new FormData();
+    form.append("files", new File([""], "empty.txt", { type: "text/plain" }));
+    const res = await analyze(req("/api/profiler/analyze", authed({
+      method: "POST", body: form, headers: { Accept: "application/x-ndjson" },
+    })));
+    assert.equal(res.status, 200);
+    const events = (await res.text()).split("\n").filter(Boolean).map((l) => JSON.parse(l));
+    const err = events.find((e: any) => e.type === "error");
+    assert.ok(err, "expected an error event");
+    assert.equal(err.code, "ANALYSIS_EMPTY");
+  });
+
+  /* ---------- client-side file validation helper ---------- */
+  await check("validateProfilerFiles rejects unsupported/oversized/over-limit files with reasons", async () => {
+    const { accepted, rejections } = validateProfilerFiles([
+      { name: "photo.heic", size: 1024 },
+      { name: "old.doc", size: 1024 },
+      { name: "big.pdf", size: 11 * 1024 * 1024 },
+      { name: "ok.pdf", size: 1024 },
+      { name: "also-ok.PNG", size: 2048 },
+    ], []);
+    assert.deepEqual(accepted.map((f) => f.name), ["ok.pdf", "also-ok.PNG"], "valid files accepted (ext check is case-insensitive)");
+    const byName = Object.fromEntries(rejections.map((r) => [r.fileName, r.reason]));
+    assert.match(byName["photo.heic"], /not supported/);
+    assert.match(byName["old.doc"], /not supported/);
+    assert.match(byName["big.pdf"], /exceeds 10 MB/);
+  });
+
+  await check("validateProfilerFiles enforces max count and total batch size against staged files", async () => {
+    const staged = Array.from({ length: 14 }, (_, i) => ({ name: `f${i}.pdf`, size: 1024 }));
+    const count = validateProfilerFiles([{ name: "one.pdf", size: 100 }, { name: "two.pdf", size: 100 }], staged);
+    assert.deepEqual(count.accepted.map((f) => f.name), ["one.pdf"]);
+    assert.match(count.rejections[0].reason, /maximum 15 files/);
+
+    const total = validateProfilerFiles(
+      [{ name: "rest.pdf", size: 10 * 1024 * 1024 }],
+      [{ name: "existing.pdf", size: 30 * 1024 * 1024 }],
+    );
+    assert.equal(total.accepted.length, 0);
+    assert.match(total.rejections[0].reason, /35 MB total limit/);
   });
 
   await check("analyze tops up to 4 questions with core SOP defaults when AI returns fewer", async () => {
