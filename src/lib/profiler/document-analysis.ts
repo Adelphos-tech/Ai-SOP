@@ -292,6 +292,23 @@ For every resolved disagreement add a conflicts[] entry {field, chosenValue, cho
 - profileBrief: honest executiveSummary; strengths[] cards; gapsAndRisks[] each with practical mitigation advice; recommendedSopAngle {openingHook, narrativeArc, careerGoals}.
 - suggestedQuestions: between 4 and 7 short, student-friendly questions. Combine core SOP prompts (motivation for the field, why this program/university, short & long-term goals) with targeted questions triggered by specific findings (e.g. a timeline gap, their personal role in a standout project, a field switch). Category should describe the intent (Motivation, Goals, Gap Explanation, Project Depth, etc.).`;
 
+const STAGE_B_MERGE_SYSTEM = `You are merging NEW documents into an EXISTING admissions candidate profile.
+
+You receive the current verified candidateProfile (with existingPerFileResults summarizing earlier files) plus extractions from newly uploaded documents. Produce the UPDATED full profile.
+
+SOURCE-OF-TRUTH HIERARCHY (apply to every disagreement):
+1. NEW Official Transcript / Degree Certificate > Resume and earlier non-official values
+2. NEW Official Experience / Relieving Letter > Resume
+3. NEW Official IELTS / test report > Resume claims or earlier unverified scores
+- New official documents OVERRIDE earlier resume-only dates, grades, designations and test scores. For every resolved disagreement add a conflicts[] entry {field, chosenValue, chosenSource, alternatives, reason}.
+- Remove gaps from gapsAndRisks that the new documents now resolve, and add new genuine risks discovered.
+
+Rules:
+- Never fabricate missing totals across partial semester marksheets — list the semesters present and flag that the cumulative CGPA is missing.
+- Preserve correct existing facts; only change values the new documents contradict or improve.
+- profileBrief: fully refreshed executiveSummary; strengths[] cards; gapsAndRisks[] each with practical mitigation advice (drop resolved gaps); recommendedSopAngle {openingHook, narrativeArc, careerGoals}.
+- suggestedQuestions: ONLY NEW questions triggered by findings in the NEW documents (newly discovered gaps, credentials to explain, new roles/projects to deepen). Do NOT restate existing questions — return an empty array if the new docs raise nothing new. Category should describe the intent (Motivation, Goals, Gap Explanation, Project Depth, etc.).`;
+
 // ---------- OpenAI call ----------
 
 export interface AnalyzeUsage { inputTokens: number; outputTokens: number; }
@@ -517,6 +534,50 @@ export async function synthesizeProfile(opts: {
         targetProgram: opts.targetProgram ?? null,
         degreeLevel: opts.degreeLevel ?? null,
         documents: extracted,
+      }),
+    }],
+    schema: STAGE_B_SCHEMA, maxTokens: STAGE_B_MODEL_TOKENS, signal: opts.signal,
+    timeoutMs: STAGE_B_TIMEOUT_MS,
+  });
+  return { synthesis: res.data, refusal: res.refusal, usage: res.usage };
+}
+
+/**
+ * Merge Stage B — synthesize an updated profile from the existing saved
+ * candidateProfile + earlier file summaries + NEW extractions. The same
+ * strict schema is reused; `suggestedQuestions` in the result contains ONLY
+ * newly-triggered questions (deduped by the caller against saved ones).
+ */
+export async function synthesizeMerge(opts: {
+  existingProfile: any;
+  existingFileResults: FileResult[];
+  existingQuestionPrompts: string[];
+  newFileResults: FileResult[];
+  client: OpenAI;
+  model: string;
+  signal?: AbortSignal;
+}): Promise<{ synthesis: AnalysisSynthesis | null; refusal: boolean; usage: AnalyzeUsage }> {
+  const extracted = opts.newFileResults
+    .filter((f) => f.status === "ok" && f.extraction)
+    .map((f) => ({
+      fileName: f.fileName,
+      documentType: f.documentType,
+      extraction: f.extraction,
+    }));
+  if (!extracted.length) {
+    return { synthesis: null, refusal: false, usage: { inputTokens: 0, outputTokens: 0 } };
+  }
+  const res = await callResponses<AnalysisSynthesis>({
+    client: opts.client, model: opts.model, system: STAGE_B_MERGE_SYSTEM,
+    content: [{
+      type: "input_text",
+      text: JSON.stringify({
+        existingCandidateProfile: opts.existingProfile,
+        existingPerFileResults: opts.existingFileResults.map((f) => ({
+          fileName: f.fileName, documentType: f.documentType, status: f.status,
+        })),
+        existingQuestionPrompts: opts.existingQuestionPrompts,
+        newDocuments: extracted,
       }),
     }],
     schema: STAGE_B_SCHEMA, maxTokens: STAGE_B_MODEL_TOKENS, signal: opts.signal,

@@ -198,6 +198,7 @@ export async function updateProfilerProfile(
     targetProgram?: string | null;
     degreeLevel?: string | null;
     profile?: any;
+    brief?: any;
     englishCalibration?: EnglishCalibration;
     questions?: SuggestedQuestion[];
   },
@@ -211,6 +212,7 @@ export async function updateProfilerProfile(
   if (patch.targetProgram !== undefined) { cols.push("target_program = ?"); params.push(patch.targetProgram); }
   if (patch.degreeLevel !== undefined) { cols.push("degree_level = ?"); params.push(patch.degreeLevel); }
   if (patch.profile !== undefined) { cols.push("profile_json = ?"); params.push(JSON.stringify(patch.profile)); }
+  if (patch.brief !== undefined) { cols.push("brief_json = ?"); params.push(JSON.stringify(patch.brief)); }
   if (patch.englishCalibration !== undefined) { cols.push("english_calibration_json = ?"); params.push(JSON.stringify(patch.englishCalibration)); }
   if (patch.questions !== undefined) { cols.push("questions_json = ?"); params.push(JSON.stringify(patch.questions)); }
   if (!cols.length) return false;

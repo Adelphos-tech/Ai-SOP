@@ -12,6 +12,8 @@ import {
   PageContainer, PrimaryButton, SecondaryButton, LoadingRows, ErrorState,
 } from "@/components/ui";
 import { MANUAL_OVERRIDE_VALUES, calibrationDisplayBasis, type ManualOverride } from "@/lib/profiler/ielts-calibration";
+import MergeDocumentsPanel from "@/components/profiler/MergeDocumentsPanel";
+import { useVisibilityPolling } from "@/lib/profiler/use-visibility-polling";
 
 const TIER_LABEL: Record<string, string> = {
   BAND_5_5_6_0: "Band 5.5–6.0", BAND_6_5: "Band 6.5",
@@ -156,6 +158,15 @@ export default function ProfilerDetailPage() {
   const [sopCopied, setSopCopied] = useState(false);
   const genTimer = useRef<ReturnType<typeof setInterval> | null>(null);
 
+  // ---- Merge follow-up documents + live student submission ----
+  const [mergeOpen, setMergeOpen] = useState(false);
+  const [mergeBanner, setMergeBanner] = useState("");
+  const [newSuggestions, setNewSuggestions] = useState<any[]>([]);
+  const [submittedBanner, setSubmittedBanner] = useState<"clean" | "dirty" | null>(null);
+  const pendingFresh = useRef<any>(null);
+  const stateRef = useRef({ rec: null as any, dirty: false, sopDirty: false });
+  stateRef.current = { rec, dirty, sopDirty };
+
   const load = useCallback(async () => {
     setLoading(true); setLoadError("");
     try {
@@ -167,6 +178,45 @@ export default function ProfilerDetailPage() {
     finally { setLoading(false); }
   }, [id]);
   useEffect(() => { load(); }, [load]);
+
+  // Silent poll while the student still has an open link — catches the
+  // SUBMITTED flip without the counselor refreshing. Never clobbers
+  // unsaved edits: a dirty workspace gets a non-destructive banner.
+  useVisibilityPolling(async (signal) => {
+    const res = await fetch(`/api/profiler/profiles/${id}`, { signal });
+    if (!res.ok) return;
+    const data = await res.json().catch(() => ({}));
+    const fresh = data.profile;
+    if (!fresh) return;
+    const cur = stateRef.current;
+    if (cur.rec?.status === "AWAITING_STUDENT" && fresh.status === "SUBMITTED") {
+      if (!cur.dirty && !cur.sopDirty) {
+        pendingFresh.current = null;
+        setRec(fresh); setSopDraft(null);
+        setSubmittedBanner("clean");
+      } else {
+        pendingFresh.current = fresh;
+        setSubmittedBanner("dirty");
+      }
+    }
+  }, { enabled: rec?.status === "AWAITING_STUDENT" });
+
+  // Apply ONLY the intake fields from a detected submission — local
+  // unsaved edits to profile/questions stay untouched.
+  const loadAnswers = () => {
+    const fresh = pendingFresh.current;
+    if (!fresh) return;
+    setRec((r: any) => r ? {
+      ...r,
+      status: fresh.status,
+      answers: fresh.answers,
+      submittedAt: fresh.submittedAt,
+      intakeToken: fresh.intakeToken,
+      intakeExpiresAt: fresh.intakeExpiresAt,
+    } : r);
+    pendingFresh.current = null;
+    setSubmittedBanner(null);
+  };
 
   const setP = (fn: (r: any) => any) => { setRec((r: any) => fn({ ...r })); setDirty(true); };
   const profile = rec?.profile ?? {};
@@ -334,6 +384,26 @@ export default function ProfilerDetailPage() {
     router.push("/humanizer");
   };
 
+  // ---------- merge follow-up documents ----------
+  const onMergeComplete = (payload: any) => {
+    const fresh = payload.profile;
+    const sum = payload.summary ?? {};
+    const qs = Array.isArray(payload.newSuggestedQuestions) ? payload.newSuggestedQuestions : [];
+    setMergeOpen(false);
+    if (qs.length && fresh?.status !== "SUBMITTED" && fresh?.status !== "SOP_READY") setNewSuggestions(qs);
+    const parts = [`Merged ${sum.mergedFiles ?? 0} new document${(sum.mergedFiles ?? 0) === 1 ? "" : "s"}`];
+    if (sum.ieltsChanged && fresh?.englishCalibration) parts.push(`IELTS updated to ${TIER_LABEL[fresh.englishCalibration.tier] ?? "a new band"}`);
+    if (sum.resolvedGaps > 0) parts.push(`${sum.resolvedGaps} gap${sum.resolvedGaps === 1 ? "" : "s"} resolved`);
+    if (sum.warnings > 0) parts.push(`${sum.warnings} file${sum.warnings === 1 ? "" : "s"} skipped`);
+    let text = parts.join(" · ");
+    if (fresh && !dirty && !sopDirty) {
+      setRec(fresh); setSopDraft(null); setDirty(false);
+    } else if (fresh) {
+      text += " — save your edits to see the refreshed profile";
+    }
+    setMergeBanner(text);
+  };
+
   const sopReport = rec?.sopMeta?.calibrationReport ?? null;
   const sopTextValue = sopDraft ?? rec?.sopText ?? "";
 
@@ -360,6 +430,7 @@ export default function ProfilerDetailPage() {
         <div className="flex-1" />
         <CalibrationPill cal={rec.englishCalibration}
           onOverride={v => setP(r => { r.englishCalibration = { ...r.englishCalibration, manualOverride: v }; return r; })} />
+        <SecondaryButton onClick={() => setMergeOpen(v => !v)}>+ Upload More Documents</SecondaryButton>
         <span title={!questions.length ? "Add at least one question first" : "Share the questionnaire link with the student"}>
           <SecondaryButton onClick={openShare} disabled={!questions.length}>
             Send Shareable Link
@@ -370,6 +441,51 @@ export default function ProfilerDetailPage() {
         </PrimaryButton>
       </div>
       {notice && <p className={`text-sm mb-3 ${notice === "Saved." ? "text-dvivid-success" : "text-dvivid-error"}`} role="status">{notice}</p>}
+
+      {submittedBanner === "clean" && (
+        <div className="mb-3 flex items-center justify-between gap-3 rounded-input border border-dvivid-success/40 bg-dvivid-success-light/40 px-3 py-2" role="status">
+          <p className="text-sm text-dvivid-success">Student just submitted their questionnaire — view in Student Questions &amp; Answers.</p>
+          <button type="button" onClick={() => { setTab("questions"); setSubmittedBanner(null); }}
+            className="text-xs font-medium text-dvivid-primary hover:underline shrink-0">View answers</button>
+        </div>
+      )}
+      {submittedBanner === "dirty" && (
+        <div className="mb-3 flex items-center justify-between gap-3 rounded-input border border-dvivid-warning/40 bg-dvivid-warning-light/40 px-3 py-2" role="status">
+          <p className="text-sm text-dvivid-warning">Student just submitted their questionnaire — save your edits or click Load Answers to view.</p>
+          <SecondaryButton onClick={loadAnswers}>Load Answers</SecondaryButton>
+        </div>
+      )}
+      {mergeBanner && (
+        <div className="mb-3 flex items-center justify-between gap-3 rounded-input border border-dvivid-primary/30 bg-dvivid-primary-light/30 px-3 py-2" role="status">
+          <p className="text-sm text-dvivid-primary">{mergeBanner}</p>
+          <button type="button" onClick={() => setMergeBanner("")} className="text-dvivid-text-muted hover:text-dvivid-text-primary" aria-label="Dismiss">×</button>
+        </div>
+      )}
+      {mergeOpen && (
+        <div className="mb-4">
+          {(dirty || sopDirty) && (
+            <p className="mb-2 text-xs text-dvivid-warning">You have unsaved edits — merging writes to the saved profile, so save your edits afterwards to see everything together.</p>
+          )}
+          <MergeDocumentsPanel profileId={id} onComplete={onMergeComplete} onCancel={() => setMergeOpen(false)} />
+        </div>
+      )}
+      {!!newSuggestions.length && rec.status !== "SUBMITTED" && rec.status !== "SOP_READY" && (
+        <div className="mb-4 border border-dvivid-primary/30 bg-dvivid-primary-light/20 rounded-card p-3.5">
+          <p className="text-xs font-semibold uppercase tracking-wide text-dvivid-primary mb-2">New suggested questions from merged documents</p>
+          <ul className="space-y-2">
+            {newSuggestions.map((q: any) => (
+              <li key={q.id} className="flex items-start justify-between gap-3 text-sm">
+                <span className="text-dvivid-text-secondary">{q.prompt} <span className="text-[11px] text-dvivid-text-muted">({q.category})</span></span>
+                <button type="button" onClick={() => {
+                  setP(r => { r.questions = [...r.questions, { ...q }]; return r; });
+                  setNewSuggestions(prev => prev.filter(x => x.id !== q.id));
+                }} className="text-xs font-medium text-dvivid-primary hover:underline shrink-0">+ Add to Questions</button>
+              </li>
+            ))}
+          </ul>
+          <button type="button" onClick={() => setNewSuggestions([])} className="mt-2 text-[11px] text-dvivid-text-muted hover:underline">Dismiss all</button>
+        </div>
+      )}
 
       {/* ---- tabs ---- */}
       <div className="flex gap-1 border-b border-dvivid-border-light mb-5">
@@ -384,6 +500,9 @@ export default function ProfilerDetailPage() {
       {/* ================= TAB 1: Editable Profile ================= */}
       {tab === "profile" && (
         <div className="space-y-6">
+          <div className="flex justify-end">
+            <SecondaryButton onClick={() => setMergeOpen(v => !v)}>+ Upload More Documents</SecondaryButton>
+          </div>
           <div className="grid sm:grid-cols-3 gap-3">
             <Ed label="Email" value={profile.email ?? ""} onChange={v => setP(r => { r.profile = { ...r.profile, email: v }; return r; })} />
             <Ed label="Phone" value={profile.phone ?? ""} onChange={v => setP(r => { r.profile = { ...r.profile, phone: v }; return r; })} />
@@ -600,6 +719,11 @@ export default function ProfilerDetailPage() {
       {/* ================= TAB 4: Calibrated SOP ================= */}
       {tab === "sop" && (
         <div className="space-y-4 max-w-4xl">
+          {rec.sopMeta?.staleAfterMerge && (
+            <div className="rounded-input border border-dvivid-warning/40 bg-dvivid-warning-light/40 px-3 py-2" role="status">
+              <p className="text-sm text-dvivid-warning">New documents were merged after this SOP was generated — click Generate to update the draft.</p>
+            </div>
+          )}
           <div className="bg-white border border-dvivid-border rounded-card p-4 sm:p-5">
             <div className="flex flex-wrap items-center gap-3">
               <label className="text-xs text-dvivid-text-secondary">

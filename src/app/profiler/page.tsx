@@ -14,6 +14,7 @@ import {
 import {
   validateProfilerFiles, type ProfilerFileRejection,
 } from "@/lib/profiler/file-validation";
+import { useVisibilityPolling } from "@/lib/profiler/use-visibility-polling";
 
 interface ProfileRow {
   id: string;
@@ -71,6 +72,13 @@ function formatElapsed(totalSec: number): string {
   return `${m}:${String(s).padStart(2, "0")}`;
 }
 
+function relChecked(ts: number): string {
+  const s = Math.max(0, Math.round((Date.now() - ts) / 1000));
+  if (s < 5) return "just now";
+  if (s < 60) return `${s}s ago`;
+  return `${Math.floor(s / 60)}m ago`;
+}
+
 export default function ProfilerPage() {
   const router = useRouter();
   const [profiles, setProfiles] = useState<ProfileRow[]>([]);
@@ -94,6 +102,13 @@ export default function ProfilerPage() {
   const [analyzeError, setAnalyzeError] = useState("");
   const inputRef = useRef<HTMLInputElement>(null);
 
+  const [lastCheckedAt, setLastCheckedAt] = useState<number | null>(null);
+  const [, setLabelTick] = useState(0);
+  useEffect(() => {
+    const t = setInterval(() => setLabelTick((x) => x + 1), 5000);
+    return () => clearInterval(t);
+  }, []);
+
   const load = useCallback(async (q: string) => {
     setLoading(true); setLoadError("");
     try {
@@ -101,11 +116,26 @@ export default function ProfilerPage() {
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || "Failed to load profiles.");
       setProfiles(data.profiles ?? []);
+      setLastCheckedAt(Date.now());
     } catch (e: any) {
       setLoadError(e?.message ?? "Failed to load profiles.");
     } finally { setLoading(false); }
   }, []);
   useEffect(() => { load(search); }, [search, load]);
+
+  // Silent background refresh — rows + the Submitted badge update in
+  // place, no spinner. Pauses while an upload/analysis stream runs.
+  const refreshProfiles = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const res = await fetch(`/api/profiler/profiles${search.trim() ? `?q=${encodeURIComponent(search.trim())}` : ""}`, { signal });
+      if (!res.ok) return;
+      const data = await res.json().catch(() => ({}));
+      setProfiles(data.profiles ?? []);
+      setLastCheckedAt(Date.now());
+      setLoadError("");
+    } catch { /* background tick — stay quiet */ }
+  }, [search]);
+  useVisibilityPolling((signal) => refreshProfiles(signal), { enabled: !running });
 
   // Elapsed timer while analysis runs.
   useEffect(() => {
@@ -328,6 +358,15 @@ export default function ProfilerPage() {
               </button>
             );
           })}
+        </div>
+        <div className="ml-auto flex items-center gap-2 text-[11px] text-dvivid-text-muted">
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-dvivid-success-light text-dvivid-success font-medium">
+            <span className="inline-block h-1.5 w-1.5 rounded-full bg-dvivid-success" />
+            Live
+          </span>
+          {lastCheckedAt && <span>checked {relChecked(lastCheckedAt)}</span>}
+          <button type="button" onClick={() => refreshProfiles()} aria-label="Refresh now" title="Refresh now"
+            className="px-1.5 py-1 rounded hover:bg-dvivid-surface-alt text-dvivid-text-secondary">⟳</button>
         </div>
       </div>
 
