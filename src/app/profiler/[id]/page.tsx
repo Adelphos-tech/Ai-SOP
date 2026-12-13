@@ -14,6 +14,7 @@ import {
 import { MANUAL_OVERRIDE_VALUES, calibrationDisplayBasis, type ManualOverride } from "@/lib/profiler/ielts-calibration";
 import MergeDocumentsPanel from "@/components/profiler/MergeDocumentsPanel";
 import { useVisibilityPolling } from "@/lib/profiler/use-visibility-polling";
+import { UniversityCombobox } from "@/components/profiler/UniversityCombobox";
 
 const TIER_LABEL: Record<string, string> = {
   BAND_5_5_6_0: "Band 5.5–6.0", BAND_6_5: "Band 6.5",
@@ -158,6 +159,11 @@ export default function ProfilerDetailPage() {
   const [sopCopied, setSopCopied] = useState(false);
   const genTimer = useRef<ReturnType<typeof setInterval> | null>(null);
 
+  // ---- University guidelines preview (Tab 4) ----
+  const [guideline, setGuideline] = useState<any>(null);
+  const [guidelineBusy, setGuidelineBusy] = useState(false);
+  const [guidelineExpanded, setGuidelineExpanded] = useState(false);
+
   // ---- Merge follow-up documents + live student submission ----
   const [mergeOpen, setMergeOpen] = useState(false);
   const [mergeBanner, setMergeBanner] = useState("");
@@ -254,7 +260,9 @@ export default function ProfilerDetailPage() {
         method: "PATCH", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           candidateName: rec.candidateName,
-          targetUniversity: rec.targetUniversity, targetProgram: rec.targetProgram,
+          targetUniversity: rec.targetUniversity,
+          targetUniversityDomain: rec.profile?.targetUniversityDomain ?? null,
+          targetProgram: rec.targetProgram,
           degreeLevel: rec.degreeLevel,
           profile, questions,
           manualOverride: rec.englishCalibration?.manualOverride ?? "Auto",
@@ -338,6 +346,26 @@ export default function ProfilerDetailPage() {
     }
   }
   useEffect(() => () => { if (genTimer.current) clearInterval(genTimer.current); }, []);
+
+  // "Check Official Guidelines" — the resolve endpoint hits the cache
+  // first (0 tokens) and only searches once on a miss.
+  async function checkGuidelines() {
+    const uni = rec?.targetUniversity?.trim();
+    if (!uni || guidelineBusy) return;
+    setGuidelineBusy(true);
+    try {
+      const res = await fetch("/api/profiler/university-guidelines/resolve", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          universityName: uni,
+          officialDomain: rec?.profile?.targetUniversityDomain ?? null,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) setGuideline(data.resolution ?? null);
+    } catch { /* card stays on its last state */ }
+    finally { setGuidelineBusy(false); }
+  }
 
   async function saveSop() {
     const text = sopDraft ?? rec?.sopText ?? "";
@@ -425,6 +453,16 @@ export default function ProfilerDetailPage() {
         <input value={rec.candidateName} onChange={e => setP(r => { r.candidateName = e.target.value; return r; })}
           className="text-lg font-semibold text-dvivid-text-primary border-b border-transparent hover:border-dvivid-border focus:border-dvivid-primary focus:outline-none px-1"
           aria-label="Candidate name" />
+        <div className="w-72">
+          <UniversityCombobox
+            value={rec.targetUniversity ?? ""}
+            onPick={({ name, domain }) => setP(r => {
+              r.targetUniversity = name;
+              r.profile = { ...(r.profile ?? {}), targetUniversityDomain: domain };
+              return r;
+            })}
+          />
+        </div>
         <input value={rec.targetProgram ?? ""} onChange={e => setP(r => { r.targetProgram = e.target.value; return r; })}
           placeholder="Target program" className="px-2 py-1 border border-dvivid-border rounded text-sm focus:outline-none" />
         <div className="flex-1" />
@@ -724,6 +762,63 @@ export default function ProfilerDetailPage() {
               <p className="text-sm text-dvivid-warning">New documents were merged after this SOP was generated — click Generate to update the draft.</p>
             </div>
           )}
+          {(() => {
+            const gr = guideline ?? rec.sopMeta?.guidelineResolution ?? null;
+            const official = gr?.mode === "official_cached" || gr?.mode === "official_searched_now";
+            const g = gr?.guidelines ?? null;
+            if (!rec.targetUniversity && !gr) return (
+              <p className="text-xs text-dvivid-text-muted">No target university set — the draft uses the Universal SOP Format.</p>
+            );
+            return (
+              <div className="border border-dvivid-border rounded-card p-3.5 bg-white">
+                <div className="flex flex-wrap items-center gap-2">
+                  {official ? (
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-dvivid-success-light text-dvivid-success text-[11px] font-medium">
+                      Official Guidelines · {gr.canonicalName}{gr.officialDomain ? ` (${gr.officialDomain})` : ""}
+                      {gr.mode === "official_cached" ? " · Cached (0 tokens)" : " · Verified now"}
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-dvivid-surface-alt text-dvivid-text-secondary text-[11px] font-medium">
+                      Universal SOP Format{gr?.canonicalName ? ` · no official rules found for ${gr.canonicalName}` : ""}
+                    </span>
+                  )}
+                  <div className="flex-1" />
+                  {official && (g || (gr.sourceUrls ?? []).length) && (
+                    <button type="button" onClick={() => setGuidelineExpanded(v => !v)}
+                      className="text-xs text-dvivid-primary hover:underline">
+                      {guidelineExpanded ? "Hide details" : "Show details"}
+                    </button>
+                  )}
+                  {rec.targetUniversity && !official && (
+                    <SecondaryButton onClick={checkGuidelines} disabled={guidelineBusy}>
+                      {guidelineBusy ? "Checking…" : "Check Official Guidelines"}
+                    </SecondaryButton>
+                  )}
+                  {rec.targetUniversity && official && guideline == null && (
+                    <SecondaryButton onClick={checkGuidelines} disabled={guidelineBusy}>
+                      {guidelineBusy ? "Checking…" : "Refresh preview"}
+                    </SecondaryButton>
+                  )}
+                </div>
+                {official && guidelineExpanded && (
+                  <div className="mt-3 space-y-1.5 text-xs text-dvivid-text-secondary">
+                    {g?.wordLimitMin || g?.wordLimitMax ? <p>• Word limit: {g.wordLimitMin ?? "?"}–{g.wordLimitMax ?? "?"}</p> : null}
+                    {g?.pageLimit ? <p>• Page limit: {g.pageLimit}</p> : null}
+                    {(g?.requiredTopics ?? []).map((s: string, i: number) => <p key={`t${i}`}>• Required: {s}</p>)}
+                    {(g?.formattingRules ?? []).map((s: string, i: number) => <p key={`f${i}`}>• Formatting: {s}</p>)}
+                    {(g?.explicitDonts ?? []).map((s: string, i: number) => <p key={`d${i}`}>• Don't: {s}</p>)}
+                    {gr.summary && <p className="text-dvivid-text-muted">{gr.summary}</p>}
+                    <div className="pt-1 space-y-0.5">
+                      {(gr.sourceUrls ?? []).map((s: any, i: number) => (
+                        <a key={i} href={s.url} target="_blank" rel="noopener noreferrer"
+                          className="block truncate text-dvivid-primary hover:underline">{s.title}</a>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
           <div className="bg-white border border-dvivid-border rounded-card p-4 sm:p-5">
             <div className="flex flex-wrap items-center gap-3">
               <label className="text-xs text-dvivid-text-secondary">

@@ -16,6 +16,7 @@ import {
   type AnalyzeProgressEvent, type FileResult,
 } from "@/lib/profiler/document-analysis";
 import { computeEnglishCalibration, type EnglishSubScores } from "@/lib/profiler/ielts-calibration";
+import { normalizeOfficialDomain } from "@/lib/profiler/university-guidelines";
 import { createProfilerProfile, type ProfilerRecord, type SuggestedQuestion } from "@/lib/profiler/profiler-store";
 import {
   MAX_PROFILER_FILES, MAX_PROFILER_FILE_BYTES, MAX_PROFILER_TOTAL_BYTES,
@@ -39,6 +40,7 @@ const DEFAULT_QUESTIONS: Omit<SuggestedQuestion, "id" | "source">[] = [
 interface AnalysisInput {
   files: { index: number; fileName: string; mime: string; size: number; buffer: Buffer }[];
   targetUniversity: string | null;
+  targetUniversityDomain: string | null;
   targetProgram: string | null;
   degreeLevel: string | null;
   client: OpenAI;
@@ -51,7 +53,7 @@ type AnalysisOutcome =
   | { ok: false; body: Record<string, unknown>; status: number };
 
 async function runAnalysis(input: AnalysisInput): Promise<AnalysisOutcome> {
-  const { files, targetUniversity, targetProgram, degreeLevel, client, consultantId, onProgress } = input;
+  const { files, targetUniversity, targetUniversityDomain, targetProgram, degreeLevel, client, consultantId, onProgress } = input;
 
   // ---- Stage A: per-file extraction (concurrency 3) ----
   const preflight: FileResult[] = [];
@@ -136,6 +138,7 @@ async function runAnalysis(input: AnalysisInput): Promise<AnalysisOutcome> {
     targetUniversity, targetProgram, degreeLevel,
     profile: {
       ...stageB.synthesis.candidateProfile,
+      ...(targetUniversityDomain ? { targetUniversityDomain } : {}),
       conflicts: stageB.synthesis.conflicts,
       fileResults,
     },
@@ -186,6 +189,7 @@ export async function POST(request: NextRequest) {
     }
 
     const targetUniversity = (form.get("targetUniversity") as string)?.trim() || null;
+    const targetUniversityDomain = normalizeOfficialDomain(form.get("targetUniversityDomain") as string);
     const targetProgram = (form.get("targetProgram") as string)?.trim() || null;
     const degreeLevel = (form.get("degreeLevel") as string)?.trim() || null;
 
@@ -196,7 +200,7 @@ export async function POST(request: NextRequest) {
     const wantsStream = /application\/x-ndjson|text\/event-stream/.test(request.headers.get("accept") ?? "");
 
     if (!wantsStream) {
-      const outcome = await runAnalysis({ files, targetUniversity, targetProgram, degreeLevel, client, consultantId: consultant.id });
+      const outcome = await runAnalysis({ files, targetUniversity, targetUniversityDomain, targetProgram, degreeLevel, client, consultantId: consultant.id });
       if (!outcome.ok) return jsonNoStore(outcome.body, { status: outcome.status });
       return jsonNoStore({ profile: outcome.record }, { status: 201 });
     }
@@ -216,7 +220,7 @@ export async function POST(request: NextRequest) {
         }, HEARTBEAT_MS);
         try {
           const outcome = await runAnalysis({
-            files, targetUniversity, targetProgram, degreeLevel, client,
+            files, targetUniversity, targetUniversityDomain, targetProgram, degreeLevel, client,
             consultantId: consultant.id, onProgress: send,
           });
           if (outcome.ok) {

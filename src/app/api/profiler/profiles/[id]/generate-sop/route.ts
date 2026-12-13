@@ -9,6 +9,7 @@ import { getOpenAIClient } from "@/lib/ai/openai-client";
 import { emitEvent } from "@/lib/observability/events";
 import { getProfilerProfile, updateProfilerIntake } from "@/lib/profiler/profiler-store";
 import { generateSop } from "@/lib/profiler/sop-generation";
+import { resolveUniversityGuidelines } from "@/lib/profiler/university-guidelines";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -39,6 +40,17 @@ export async function POST(request: NextRequest, { params }: Params) {
       Math.round(Number(body?.wordLimit)) || DEFAULT_WORD_LIMIT));
     const includeStudentAnswers = body?.includeStudentAnswers !== false;
 
+    // "Search once, forever": cached hits cost 0 tokens; a miss runs the
+    // single official-domain-scoped web_search then is cached permanently.
+    const guidelineResolution = rec.targetUniversity
+      ? await resolveUniversityGuidelines({
+          universityName: rec.targetUniversity,
+          officialDomain: rec.profile?.targetUniversityDomain ?? null,
+          client,
+          consultantId: consultant.id,
+        })
+      : null;
+
     const result = await generateSop({
       client,
       profile: rec.profile,
@@ -51,6 +63,7 @@ export async function POST(request: NextRequest, { params }: Params) {
       wordLimit,
       customInstructions: body?.customInstructions ?? null,
       includeStudentAnswers,
+      guidelineResolution,
     });
 
     if (result.refusal) {
@@ -69,6 +82,14 @@ export async function POST(request: NextRequest, { params }: Params) {
       usedStudentAnswers: includeStudentAnswers && Array.isArray(rec.answers) && rec.answers.length > 0,
       customInstructions: body?.customInstructions?.trim() || null,
       editedAfterGeneration: false,
+      guidelineResolution: guidelineResolution ? {
+        mode: guidelineResolution.mode,
+        universityId: guidelineResolution.universityId ?? null,
+        canonicalName: guidelineResolution.canonicalName ?? null,
+        officialDomain: guidelineResolution.officialDomain ?? null,
+        summary: guidelineResolution.summary ?? null,
+        sourceUrls: guidelineResolution.sourceUrls ?? [],
+      } : null,
     };
 
     const ok = await updateProfilerIntake(rec.id, {

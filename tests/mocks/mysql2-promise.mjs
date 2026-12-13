@@ -220,6 +220,59 @@ async function exec(sql, params = []) {
     return [{ affectedRows: existed ? 1 : 0 }];
   }
 
+  // ---- profiler_university_guidelines (guidelines cache) ----
+  if (!store.univGuidelines) store.univGuidelines = {};
+  if (/^INSERT INTO profiler_university_guidelines/.test(s)) {
+    const cols = s.match(/\(([^)]+)\)\s*VALUES/)[1].split(",").map(c => c.trim());
+    const vals = s.match(/VALUES\s*\(([^)]+)\)/)[1].split(",").map(v => v.trim());
+    const row = {};
+    let p = 0;
+    cols.forEach((c, i) => { row[c] = vals[i] === "?" ? params[p++] : vals[i].replace(/^'|'$/g, ""); });
+    if (Object.values(store.univGuidelines).some(r => r.domain_key === row.domain_key)) {
+      const err = new Error(`Duplicate entry '${row.domain_key}' for key 'domain_key'`);
+      err.code = "ER_DUP_ENTRY";
+      throw err;
+    }
+    row.created_at = new Date(); row.updated_at = new Date();
+    store.univGuidelines[row.id] = row;
+    return [{ affectedRows: 1 }];
+  }
+  if (/^SELECT \* FROM profiler_university_guidelines WHERE domain_key = \?$/.test(s)) {
+    const row = Object.values(store.univGuidelines).find(r => r.domain_key === params[0]);
+    return [row ? [row] : []];
+  }
+  if (/^SELECT \* FROM profiler_university_guidelines WHERE LOWER\(canonical_name\) = LOWER\(\?\)/.test(s)) {
+    const row = Object.values(store.univGuidelines)
+      .find(r => String(r.canonical_name ?? "").toLowerCase() === String(params[0]).toLowerCase());
+    return [row ? [row] : []];
+  }
+  if (/^SELECT \* FROM profiler_university_guidelines WHERE id = \?$/.test(s)) {
+    const row = store.univGuidelines[params[0]];
+    return [row ? [row] : []];
+  }
+  if (/^SELECT \* FROM profiler_university_guidelines/.test(s) && /LIKE \?/.test(s)) {
+    const needle = String(params[1] ?? "%%").replace(/%/g, "").toLowerCase();
+    const limit = params[params.length - 1];
+    const rows = Object.values(store.univGuidelines)
+      .filter(r => params[0] === "%%" || !needle
+        || String(r.canonical_name ?? "").toLowerCase().includes(needle)
+        || String(r.official_domain ?? "").toLowerCase().includes(needle))
+      .sort((a, b) => new Date(b.updated_at) - new Date(a.updated_at))
+      .slice(0, typeof limit === "number" ? limit : 200)
+      .map(r => ({ ...r }));
+    return [rows];
+  }
+  if (/^UPDATE profiler_university_guidelines SET /.test(s)) {
+    const m = s.match(/^UPDATE profiler_university_guidelines SET (.+?) WHERE id = \?$/);
+    const cols = m[1].split(",").map(x => x.trim().split(/\s+/)[0]);
+    const id = params[params.length - 1];
+    const row = store.univGuidelines[id];
+    if (!row) return [{ affectedRows: 0 }];
+    cols.forEach((col, i) => { row[col] = params[i]; });
+    row.updated_at = new Date();
+    return [{ affectedRows: 1 }];
+  }
+
   // ---- ryne spend ledger (writing-review-spend-ledger tests) ----
 
   // INSERT IGNORE INTO ryne_spend_counters (scope,scope_key) VALUES ('day', ?), ('total','ALL')

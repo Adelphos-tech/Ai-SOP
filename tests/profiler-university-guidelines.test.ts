@@ -1,0 +1,442 @@
+// ============================================================
+// Smart Profiler — Global University Combobox + official-domain-
+// only "search-once-forever" guidelines cache.
+// Mocked DB + OpenAI + fetch — zero live network calls.
+// Run: NODE_OPTIONS="--import ./tests/mysql2-mock-preload.mjs" npx tsx tests/profiler-university-guidelines.test.ts
+// ============================================================
+import assert from "node:assert/strict";
+import { createHash } from "crypto";
+import { NextRequest } from "next/server";
+
+import { GET as searchUniversities } from "../src/app/api/profiler/universities/search/route";
+import { POST as manualUniversity } from "../src/app/api/profiler/universities/manual/route";
+import { GET as listGuidelines } from "../src/app/api/profiler/university-guidelines/route";
+import { POST as resolveRoute } from "../src/app/api/profiler/university-guidelines/resolve/route";
+import { PATCH as patchGuideline } from "../src/app/api/profiler/university-guidelines/[id]/route";
+import { POST as refreshGuidelineRoute } from "../src/app/api/profiler/university-guidelines/[id]/refresh/route";
+import { POST as generateSopRoute } from "../src/app/api/profiler/profiles/[id]/generate-sop/route";
+
+import {
+  normalizeOfficialDomain, isOnDomainUrl, searchLocalUniversities,
+  resolveUniversityGuidelines, registerManualUniversity,
+  upsertGuideline, UNIVERSAL_SOP_GUIDELINES, localDirectory,
+} from "../src/lib/profiler/university-guidelines";
+import { createProfilerProfile } from "../src/lib/profiler/profiler-store";
+import { computeEnglishCalibration } from "../src/lib/profiler/ielts-calibration";
+import { getOpenAIClient } from "../src/lib/ai/openai-client";
+
+let pass = 0, fail = 0;
+async function check(name: string, fn: () => void | Promise<void>) {
+  try { await fn(); pass++; console.log(`PASS  ${name}`); }
+  catch (e: any) { fail++; console.log(`FAIL  ${name}: ${e?.message ?? e}`); }
+}
+
+// ---------- auth fixture ----------
+const now = Date.now();
+const COUNSELOR = { id: "c-1", email: "kai@dvivid.test", name: "Kai Counselor", role: "CONSULTANT", organization_id: null, is_active: 1 };
+const ADMIN = { id: "c-9", email: "admin@dvivid.test", name: "Ada Admin", role: "ADMIN", organization_id: null, is_active: 1 };
+const TOKEN = "9".repeat(64);
+const ADMIN_TOKEN = "8".repeat(64);
+const tokenHash = (t: string) => createHash("sha256").update(t).digest("hex");
+
+function seedDb() {
+  globalThis.__MOCK_DB = {
+    consultants: {
+      [COUNSELOR.id]: { ...COUNSELOR, password_hash: "x", created_at: new Date(), updated_at: new Date() },
+      [ADMIN.id]: { ...ADMIN, password_hash: "x", created_at: new Date(), updated_at: new Date() },
+    },
+    sessionRows: {
+      [tokenHash(TOKEN)]: {
+        session_id: "sess-u1", expires_at: new Date(now + 3600_000),
+        consultant_id: COUNSELOR.id, email: COUNSELOR.email, name: COUNSELOR.name,
+        role: COUNSELOR.role, organization_id: null, is_active: 1,
+      },
+      [tokenHash(ADMIN_TOKEN)]: {
+        session_id: "sess-u9", expires_at: new Date(now + 3600_000),
+        consultant_id: ADMIN.id, email: ADMIN.email, name: ADMIN.name,
+        role: ADMIN.role, organization_id: null, is_active: 1,
+      },
+    },
+    profilerProfiles: {},
+    univGuidelines: {},
+  } as any;
+}
+const req = (path: string, init: RequestInit = {}) => new NextRequest(`http://localhost${path}`, init);
+const authed = (init: RequestInit = {}) => ({ ...init, headers: { ...(init.headers || {}), cookie: `dvivid_session=${TOKEN}` } });
+const authedAdmin = (init: RequestInit = {}) => ({ ...init, headers: { ...(init.headers || {}), cookie: `dvivid_session=${ADMIN_TOKEN}` } });
+const idp = (id: string) => ({ params: Promise.resolve({ id }) });
+const json = (body: any) => ({ body: JSON.stringify(body), headers: { "Content-Type": "application/json" } });
+
+// ---------- OpenAI stub ----------
+interface CallRec { name: string; opts: any; }
+function stubOpenAI(handler: (o: any) => any, calls: CallRec[]) {
+  const client: any = getOpenAIClient();
+  client.responses = {
+    create: async (o: any) => {
+      calls.push({ name: o?.text?.format?.name ?? "plain", opts: o });
+      const out = await handler(o);
+      if (typeof out === "object" && out?.output_text !== undefined) return out;
+      return { status: "completed", output: [], output_text: out ?? "", usage: { input_tokens: 10, output_tokens: 20 } };
+    },
+  };
+  return client;
+}
+
+const FOUND_RESULT = JSON.stringify({
+  hasOfficialGuidelines: true,
+  wordLimitMin: 400, wordLimitMax: 1000, pageLimit: 2,
+  formattingRules: ["One page single-spaced preferred"],
+  requiredTopics: ["Motivation for the field", "Why Stanford"],
+  explicitDonts: ["Do not exceed two pages"],
+  degreeNotes: { graduate: "Address research fit", undergraduate: null, mba: null, phd: "Name a lab" },
+  summary: "Stanford GSE wants a focused 1–2 page SOP.",
+  sourceUrls: [
+    { title: "GSE SOP", url: "https://gradadmissions.stanford.edu/sop" },
+    { title: "Aggregator", url: "https://shiksha.com/stanford-sop" },
+    { title: "Fake subdomain", url: "https://fakestanford.edu.evil.com/x" },
+    { title: "Reddit", url: "https://reddit.com/r/gradadmissions" },
+  ],
+});
+
+const NOTFOUND_RESULT = JSON.stringify({
+  hasOfficialGuidelines: false,
+  wordLimitMin: null, wordLimitMax: null, pageLimit: null,
+  formattingRules: [], requiredTopics: [], explicitDonts: [],
+  degreeNotes: { graduate: null, undergraduate: null, mba: null, phd: null },
+  summary: "", sourceUrls: [{ title: "home", url: "https://www.nowherecollege.edu/" }],
+});
+
+const savedFetch = globalThis.fetch;
+function stubRor(items: any[] | "fail") {
+  globalThis.fetch = (async () => {
+    if (items === "fail") throw new Error("ror offline");
+    return new Response(JSON.stringify({ items }), { status: 200 });
+  }) as any;
+}
+function restoreFetch() { globalThis.fetch = savedFetch; }
+
+// ============================================================
+async function main() {
+  process.env.OPENAI_API_KEY = "test-key";
+
+  await check("normalizeOfficialDomain strips scheme/www/path/port/case", () => {
+    assert.equal(normalizeOfficialDomain("https://www.Stanford.EDU/grad/?x=1"), "stanford.edu");
+    assert.equal(normalizeOfficialDomain("http://mit.edu:443/a/b"), "mit.edu");
+    assert.equal(normalizeOfficialDomain("university-of-oxford.ac.uk"), "university-of-oxford.ac.uk");
+    assert.equal(normalizeOfficialDomain("gmail.com"), null);
+    assert.equal(normalizeOfficialDomain("wikipedia.org"), null);
+    assert.equal(normalizeOfficialDomain("not a domain"), null);
+    assert.equal(normalizeOfficialDomain(""), null);
+    assert.equal(normalizeOfficialDomain(null), null);
+  });
+
+  await check("isOnDomainUrl allows subdomains, rejects lookalikes", () => {
+    assert.equal(isOnDomainUrl("https://gradadmissions.stanford.edu/sop", "stanford.edu"), true);
+    assert.equal(isOnDomainUrl("https://stanford.edu/", "stanford.edu"), true);
+    assert.equal(isOnDomainUrl("http://www.stanford.edu/x", "stanford.edu"), true); // www is a real subdomain
+    assert.equal(isOnDomainUrl("https://fakestanford.edu.evil.com/x", "stanford.edu"), false);
+    assert.equal(isOnDomainUrl("https://shiksha.com/stanford", "stanford.edu"), false);
+    assert.equal(isOnDomainUrl("ftp://stanford.edu/x", "stanford.edu"), false);
+    assert.equal(isOnDomainUrl("not-a-url", "stanford.edu"), false);
+  });
+
+  await check("local dataset has ~10k global universities and matches", () => {
+    assert.ok(localDirectory().length > 9000, `expected >9000, got ${localDirectory().length}`);
+    const hits = searchLocalUniversities("stanford");
+    assert.ok(hits.some(h => /stanford/i.test(h.name)), "expected Stanford in local index");
+    assert.ok(searchLocalUniversities("oxford").length > 0);
+  });
+
+  // ---------- Layer 1: MySQL cache first ----------
+  await check("search layer 1 — cached MySQL rows first + cachedStatus", async () => {
+    seedDb();
+    await upsertGuideline({
+      domainKey: "stanford.edu", canonicalName: "Stanford University", country: "United States",
+      officialDomain: "stanford.edu", lookupStatus: "FOUND",
+      guidelines: { summary: "cached" }, sourceUrls: [{ title: "SOP", url: "https://gradadmissions.stanford.edu/sop" }],
+    });
+    const res = await searchUniversities(req("/api/profiler/universities/search?q=stanford", authed()));
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    const stanford = data.universities.find((u: any) => u.officialDomain === "stanford.edu");
+    assert.ok(stanford, "cached stanford row should appear");
+    assert.equal(stanford.cachedStatus, "FOUND");
+    // local index entry deduped by domain — only one stanford.edu
+    assert.equal(data.universities.filter((u: any) => u.officialDomain === "stanford.edu").length, 1);
+  });
+
+  await check("search empty q → up to 15 most recent cached", async () => {
+    seedDb();
+    for (let i = 0; i < 3; i++) {
+      await upsertGuideline({ domainKey: `u${i}.edu`, canonicalName: `University ${i}`, officialDomain: `u${i}.edu`, lookupStatus: "FOUND", guidelines: {}, sourceUrls: [] });
+    }
+    const res = await searchUniversities(req("/api/profiler/universities/search?q=", authed()));
+    const data = await res.json();
+    assert.equal(data.universities.length, 3);
+    assert.equal(data.universities[0].cachedStatus, "FOUND");
+  });
+
+  await check("search layer 2 — local dataset serves major universities", async () => {
+    seedDb();
+    stubRor("fail"); // must NOT be hit — plenty of local hits
+    const res = await searchUniversities(req("/api/profiler/universities/search?q=harvard", authed()));
+    restoreFetch();
+    const data = await res.json();
+    assert.ok(data.universities.some((u: any) => /harvard/i.test(u.canonicalName)));
+  });
+
+  // ---------- Layer 3: ROR fallback ----------
+  await check("search layer 3 — ROR only when <5 local hits", async () => {
+    seedDb();
+    let fetchCalls = 0;
+    globalThis.fetch = (async (url: any) => {
+      fetchCalls++;
+      assert.match(String(url), /api\.ror\.org\/v2\/organizations/);
+      return new Response(JSON.stringify({
+        items: [{
+          names: [{ value: "Zzyzx Institute of Technology", types: ["ror_display"] }],
+          links: [{ type: "website", value: "https://www.zzyzx-tech.edu.zw/" }],
+          locations: [{ geonames_details: { country_name: "Zimbabwe" } }],
+          types: ["education"],
+        }],
+      }), { status: 200 });
+    }) as any;
+    // q with zero local matches triggers ROR
+    const res = await searchUniversities(req("/api/profiler/universities/search?q=zzyzx", authed()));
+    const data = await res.json();
+    assert.ok(fetchCalls >= 1, "ROR should have been queried");
+    assert.ok(data.universities.some((u: any) => u.officialDomain === "zzyzx-tech.edu.zw"));
+    // ROR offline → silent graceful fallback, still 200
+    stubRor("fail");
+    const res2 = await searchUniversities(req("/api/profiler/universities/search?q=qqqzzz", authed()));
+    restoreFetch();
+    assert.equal(res2.status, 200);
+  });
+
+  await check("manual add persists PENDING + appears in layer 1", async () => {
+    seedDb();
+    const res = await manualUniversity(req("/api/profiler/universities/manual",
+      authed({ method: "POST", ...json({ canonicalName: "Tiny College", officialWebsite: "https://www.tinycollege.edu/about" }) })));
+    assert.equal(res.status, 201);
+    const created = (await res.json()).university;
+    assert.equal(created.officialDomain, "tinycollege.edu");
+    assert.equal(created.cachedStatus, "PENDING");
+    const res2 = await searchUniversities(req("/api/profiler/universities/search?q=tiny", authed()));
+    const data2 = await res2.json();
+    const hit = data2.universities.find((u: any) => u.canonicalName === "Tiny College");
+    assert.equal(hit.cachedStatus, "PENDING");
+  });
+
+  // ---------- strict official-domain-only web_search ----------
+  await check("web_search payload locked to bare allowed_domains + include sources", async () => {
+    seedDb();
+    const calls: CallRec[] = [];
+    const client = stubOpenAI(() => FOUND_RESULT, calls);
+    const r = await resolveUniversityGuidelines({ universityName: "Stanford University", officialDomain: "stanford.edu", client });
+    assert.equal(r.mode, "official_searched_now");
+    const ws = calls.find(c => c.opts.tools?.some((t: any) => t.type === "web_search"));
+    assert.ok(ws, "expected a web_search call");
+    const tool = ws.opts.tools.find((t: any) => t.type === "web_search");
+    assert.deepEqual(tool.filters, { allowed_domains: ["stanford.edu"] });
+    assert.deepEqual(ws.opts.include, ["web_search_call.action.sources"]);
+    // host guard: shiksha/reddit/evil-subdomain stripped; only on-domain remains
+    assert.ok(r.sourceUrls!.every(u => isOnDomainUrl(u.url, "stanford.edu")));
+    assert.equal(r.sourceUrls!.length, 1);
+    assert.equal(r.sourceUrls![0].url, "https://gradadmissions.stanford.edu/sop");
+    assert.equal(r.guidelines.requiredTopics.length, 2);
+  });
+
+  await check("zero valid on-domain URLs → NOT_FOUND + empty sources", async () => {
+    seedDb();
+    const badResult = JSON.stringify({
+      ...JSON.parse(FOUND_RESULT),
+      sourceUrls: [{ title: "agg", url: "https://collegedunia.com/x" }],
+    });
+    const calls: CallRec[] = [];
+    const client = stubOpenAI(() => badResult, calls);
+    const r = await resolveUniversityGuidelines({ universityName: "Obscure Tech", officialDomain: "obscuretech.edu", client });
+    assert.equal(r.mode, "universal_fallback_searched");
+    assert.equal(r.sourceUrls!.length, 0);
+    const cached = await resolveUniversityGuidelines({ universityName: "Obscure Tech", officialDomain: "obscuretech.edu", client });
+    assert.equal(cached.mode, "universal_fallback_cached");
+    assert.equal(calls.filter(c => c.opts.tools).length, 1, "no second web_search");
+  });
+
+  await check("hasOfficialGuidelines=false → NOT_FOUND forever", async () => {
+    seedDb();
+    const calls: CallRec[] = [];
+    const client = stubOpenAI(() => NOTFOUND_RESULT, calls);
+    const r = await resolveUniversityGuidelines({ universityName: "Nowhere College", officialDomain: "nowherecollege.edu", client });
+    assert.equal(r.mode, "universal_fallback_searched");
+    const r2 = await resolveUniversityGuidelines({ universityName: "Nowhere College", officialDomain: "nowherecollege.edu", client });
+    assert.equal(r2.mode, "universal_fallback_cached");
+    assert.equal(calls.filter(c => c.opts.tools).length, 1);
+  });
+
+  await check("once-forever: 2nd lookup = official_cached, 0 OpenAI calls", async () => {
+    seedDb();
+    const calls: CallRec[] = [];
+    const client = stubOpenAI(() => FOUND_RESULT, calls);
+    await resolveUniversityGuidelines({ universityName: "Stanford University", officialDomain: "stanford.edu", client });
+    calls.length = 0;
+    const r2 = await resolveUniversityGuidelines({ universityName: "Stanford University", officialDomain: "stanford.edu", client });
+    assert.equal(r2.mode, "official_cached");
+    assert.equal(calls.length, 0, "cache hit must make zero OpenAI calls");
+    assert.equal(r2.sourceUrls!.length, 1);
+  });
+
+  await check("concurrent lookups → strictly 1 web_search call", async () => {
+    seedDb();
+    const calls: CallRec[] = [];
+    let release: (() => void) | null = null;
+    const gate = new Promise<void>((r) => { release = r; });
+    const client = stubOpenAI(async (o: any) => {
+      if (o.tools) await gate; // hold the search so both callers overlap
+      return FOUND_RESULT;
+    }, calls);
+    const p1 = resolveUniversityGuidelines({ universityName: "Stanford University", officialDomain: "stanford.edu", client });
+    const p2 = resolveUniversityGuidelines({ universityName: "Stanford University", officialDomain: "stanford.edu", client });
+    await new Promise(r => setTimeout(r, 10));
+    release!();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1.mode, "official_searched_now");
+    // second shares the in-flight promise — could be searched_now or already cached
+    assert.ok(["official_searched_now", "official_cached"].includes(r2.mode));
+    assert.equal(calls.filter(c => c.opts.tools).length, 1, "exactly one web_search");
+  });
+
+  await check("no officialDomain + unresolvable → NOT_FOUND, never web_searches", async () => {
+    seedDb();
+    stubRor([]); // ROR finds nothing
+    const calls: CallRec[] = [];
+    // canonicalize call returns not-confident → no domain
+    const client = stubOpenAI((o: any) => {
+      assert.ok(!o.tools, "web_search must never run without a domain");
+      return JSON.stringify({ canonicalName: "", officialDomain: null, country: null, confident: false });
+    }, calls);
+    const r = await resolveUniversityGuidelines({ universityName: "qqqzzz no such school", client });
+    restoreFetch();
+    assert.equal(r.mode, "universal_fallback_searched");
+    assert.equal(calls.filter(c => c.opts.tools).length, 0);
+    // cached as NOT_FOUND under manual key
+    const r2 = await resolveUniversityGuidelines({ universityName: "qqqzzz no such school", client });
+    assert.equal(r2.mode, "universal_fallback_cached");
+  });
+
+  await check("blank university → universal_no_university, zero calls", async () => {
+    seedDb();
+    const calls: CallRec[] = [];
+    const client = stubOpenAI(() => FOUND_RESULT, calls);
+    const r = await resolveUniversityGuidelines({ universityName: "", client });
+    assert.equal(r.mode, "universal_no_university");
+    assert.deepEqual(r.guidelines, UNIVERSAL_SOP_GUIDELINES);
+    assert.equal(calls.length, 0);
+  });
+
+  // ---------- generate-sop integration ----------
+  const seedSopProfile = async (uniDomain: string | null) => createProfilerProfile({
+    createdByConsultantId: COUNSELOR.id,
+    candidateName: "Priya Sharma",
+    targetUniversity: "Stanford University",
+    targetProgram: "MS CS",
+    profile: { name: "Priya Sharma", education: [], targetUniversityDomain: uniDomain },
+    brief: { executiveSummary: "x" },
+    englishCalibration: computeEnglishCalibration({ subScores: { writing: 6.5, overall: 6.5 } }),
+  });
+
+  await check("generate-sop injects official guidelines + IELTS tier + meta", async () => {
+    seedDb();
+    const rec = await seedSopProfile("stanford.edu");
+    const calls: CallRec[] = [];
+    stubOpenAI((o: any) => {
+      if (o.tools) return FOUND_RESULT;
+      const sys = o.input[0].content[0].text;
+      assert.match(sys, /official guidelines published by Stanford University \(stanford\.edu\)/i);
+      assert.match(sys, /Required prompts\/topics: Motivation for the field; Why Stanford/);
+      assert.match(sys, /Explicit don'ts: Do not exceed two pages/);
+      assert.match(sys, /LANGUAGE CALIBRATION/); // IELTS tier preserved
+      assert.match(sys, /zero invention/i);
+      return "Generated SOP draft text.";
+    }, calls);
+    const res = await generateSopRoute(req(`/api/profiler/profiles/${rec.id}/generate-sop`, authed({ method: "POST", ...json({}) })), idp(rec.id));
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.equal(data.sopMeta.guidelineResolution.mode, "official_searched_now");
+    assert.equal(data.sopMeta.guidelineResolution.officialDomain, "stanford.edu");
+    assert.equal(data.sopMeta.appliedTier, "BAND_6_5");
+  });
+
+  await check("generate-sop falls back to universal format when NOT_FOUND", async () => {
+    seedDb();
+    const rec = await createProfilerProfile({
+      createdByConsultantId: COUNSELOR.id, candidateName: "Priya Sharma",
+      targetUniversity: "Nowhere College",
+      profile: { name: "Priya Sharma", education: [] },
+      brief: { executiveSummary: "x" },
+      englishCalibration: computeEnglishCalibration({ subScores: { writing: 6.5 } }),
+    });
+    const calls: CallRec[] = [];
+    stubOpenAI((o: any) => {
+      if (o.tools) return NOTFOUND_RESULT;
+      const sys = o.input[0].content[0].text;
+      assert.match(sys, /Universal SOP Format/);
+      assert.match(sys, /Opening Hook & Field Motivation/);
+      return "Draft.";
+    }, calls);
+    const res = await generateSopRoute(req(`/api/profiler/profiles/${rec.id}/generate-sop`, authed({ method: "POST", ...json({}) })), idp(rec.id));
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.equal(data.sopMeta.guidelineResolution.mode, "universal_fallback_searched");
+  });
+
+  // ---------- cache management routes ----------
+  await check("list + resolve + patch + refresh routes", async () => {
+    seedDb();
+    await upsertGuideline({ domainKey: "stanford.edu", canonicalName: "Stanford University", officialDomain: "stanford.edu", lookupStatus: "FOUND", guidelines: { summary: "s" }, sourceUrls: [{ title: "SOP", url: "https://gradadmissions.stanford.edu/sop" }] });
+    const list = await listGuidelines(req("/api/profiler/university-guidelines", authed()));
+    const rows = (await list.json()).universities;
+    assert.equal(rows.length, 1);
+    const id = rows[0].id;
+
+    const patchRes = await patchGuideline(req(`/api/profiler/university-guidelines/${id}`,
+      authed({ method: "PATCH", ...json({ guidelines: { summary: "Edited note" }, sourceUrls: [{ title: "ok", url: "https://stanford.edu/x" }, { title: "bad", url: "https://evil.com/x" }] }) })),
+      idp(id));
+    assert.equal(patchRes.status, 200);
+    const patched = (await patchRes.json()).university;
+    assert.equal(patched.guidelines.summary, "Edited note");
+    assert.equal(patched.sourceUrls.length, 1, "off-domain URL must be stripped by PATCH too");
+
+    // non-admin refresh → 403
+    const forbid = await refreshGuidelineRoute(req(`/api/profiler/university-guidelines/${id}/refresh`, authed({ method: "POST" })), idp(id));
+    assert.equal(forbid.status, 403);
+  });
+
+  await check("admin refresh re-searches with domain lock", async () => {
+    seedDb();
+    const rec = await upsertGuideline({ domainKey: "stanford.edu", canonicalName: "Stanford University", officialDomain: "stanford.edu", lookupStatus: "NOT_FOUND", guidelines: {}, sourceUrls: [] });
+    const calls: CallRec[] = [];
+    stubOpenAI(() => FOUND_RESULT, calls);
+    const res = await refreshGuidelineRoute(req(`/api/profiler/university-guidelines/${rec.id}/refresh`, authedAdmin({ method: "POST" })), idp(rec.id));
+    assert.equal(res.status, 200);
+    const u = (await res.json()).university;
+    assert.equal(u.lookup_status ?? u.lookupStatus, "FOUND");
+    const ws = calls.find(c => c.opts.tools);
+    assert.deepEqual(ws.opts.tools[0].filters.allowed_domains, ["stanford.edu"]);
+  });
+
+  // ---------- auth guards ----------
+  await check("401 unauthenticated on all guidelines routes", async () => {
+    seedDb();
+    assert.equal((await searchUniversities(req("/api/profiler/universities/search?q=x"))).status, 401);
+    assert.equal((await manualUniversity(req("/api/profiler/universities/manual", { method: "POST", ...json({ canonicalName: "X" }) }))).status, 401);
+    assert.equal((await listGuidelines(req("/api/profiler/university-guidelines"))).status, 401);
+    assert.equal((await resolveRoute(req("/api/profiler/university-guidelines/resolve", { method: "POST", ...json({ universityName: "X" }) }))).status, 401);
+    assert.equal((await patchGuideline(req("/api/profiler/university-guidelines/id-1", { method: "PATCH", ...json({}) }), idp("id-1"))).status, 401);
+    assert.equal((await refreshGuidelineRoute(req("/api/profiler/university-guidelines/id-1/refresh", { method: "POST" }), idp("id-1"))).status, 401);
+  });
+
+  console.log(`\n${pass} passed, ${fail} failed`);
+  if (fail) process.exit(1);
+}
+
+main().catch((e) => { console.error(e); process.exit(1); });

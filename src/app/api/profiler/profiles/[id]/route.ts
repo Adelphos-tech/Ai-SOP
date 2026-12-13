@@ -8,6 +8,7 @@ import {
   deleteProfilerProfile, getProfilerProfile, updateProfilerProfile, updateProfilerIntake,
 } from "@/lib/profiler/profiler-store";
 import { computeEnglishCalibration, evaluateSopCalibration, MANUAL_OVERRIDE_VALUES } from "@/lib/profiler/ielts-calibration";
+import { normalizeOfficialDomain } from "@/lib/profiler/university-guidelines";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -48,6 +49,13 @@ export async function PATCH(request: NextRequest, { params }: Params) {
     if (body.targetProgram !== undefined) patch.targetProgram = body.targetProgram || null;
     if (body.degreeLevel !== undefined) patch.degreeLevel = body.degreeLevel || null;
     if (body.profile !== undefined && typeof body.profile === "object") patch.profile = body.profile;
+    // Selected official domain rides inside profile_json — no migration needed.
+    if (body.targetUniversityDomain !== undefined) {
+      patch.profile = {
+        ...(patch.profile ?? existing.profile ?? {}),
+        targetUniversityDomain: normalizeOfficialDomain(body.targetUniversityDomain),
+      };
+    }
     if (Array.isArray(body.questions)) {
       const clean = body.questions.filter(
         (q: any) => q && typeof q.id === "string" && typeof q.prompt === "string" && q.prompt.trim(),
