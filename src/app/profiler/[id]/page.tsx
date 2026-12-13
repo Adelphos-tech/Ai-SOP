@@ -163,6 +163,13 @@ export default function ProfilerDetailPage() {
   const [guideline, setGuideline] = useState<any>(null);
   const [guidelineBusy, setGuidelineBusy] = useState(false);
   const [guidelineExpanded, setGuidelineExpanded] = useState(false);
+  const [rulesOpen, setRulesOpen] = useState(false);
+  const [rulesBusy, setRulesBusy] = useState(false);
+  const [rulesError, setRulesError] = useState("");
+  const [rulesForm, setRulesForm] = useState({
+    wordLimitMin: "", wordLimitMax: "", pageLimit: "",
+    requiredTopics: "", formattingRules: "", explicitDonts: "", summary: "", links: "",
+  });
 
   // ---- Merge follow-up documents + live student submission ----
   const [mergeOpen, setMergeOpen] = useState(false);
@@ -365,6 +372,50 @@ export default function ProfilerDetailPage() {
       if (res.ok) setGuideline(data.resolution ?? null);
     } catch { /* card stays on its last state */ }
     finally { setGuidelineBusy(false); }
+  }
+
+  // "Edit Rules" — counselor-entered official rules saved once to the
+  // shared cache row, so every future SOP for this university uses them
+  // at 0 tokens.
+  async function saveRules(universityId: string, base: any) {
+    const lines = (v: string) => v.split("\n").map(x => x.trim()).filter(Boolean);
+    const num = (v: string) => (v.trim() && Number.isFinite(Number(v)) ? Number(v) : null);
+    const guidelines = {
+      wordLimitMin: num(rulesForm.wordLimitMin),
+      wordLimitMax: num(rulesForm.wordLimitMax),
+      pageLimit: num(rulesForm.pageLimit),
+      requiredTopics: lines(rulesForm.requiredTopics),
+      formattingRules: lines(rulesForm.formattingRules),
+      explicitDonts: lines(rulesForm.explicitDonts),
+      summary: rulesForm.summary.trim(),
+    };
+    const hasRules = guidelines.wordLimitMin || guidelines.wordLimitMax || guidelines.pageLimit
+      || guidelines.requiredTopics.length || guidelines.formattingRules.length || guidelines.explicitDonts.length;
+    if (!hasRules) { setRulesError("Add at least one rule — a limit, required topic, formatting rule or don't."); return; }
+    setRulesBusy(true); setRulesError("");
+    try {
+      const res = await fetch(`/api/profiler/university-guidelines/${universityId}`, {
+        method: "PATCH", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          lookupStatus: "FOUND",
+          guidelines,
+          sourceUrls: lines(rulesForm.links).map(url => ({ title: url, url })),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Failed to save rules.");
+      const u = data.university;
+      setGuideline({
+        ...base,
+        mode: "official_cached",
+        lookupStatus: "FOUND",
+        guidelines: u?.guidelines ?? guidelines,
+        summary: u?.guidelines?.summary ?? guidelines.summary,
+        sourceUrls: u?.sourceUrls ?? [],
+      });
+      setRulesOpen(false); setGuidelineExpanded(true);
+    } catch (e: any) { setRulesError(e?.message ?? "Failed to save rules."); }
+    finally { setRulesBusy(false); }
   }
 
   async function saveSop() {
@@ -766,6 +817,7 @@ export default function ProfilerDetailPage() {
             const gr = guideline ?? rec.sopMeta?.guidelineResolution ?? null;
             const official = gr?.mode === "official_cached" || gr?.mode === "official_searched_now";
             const g = gr?.guidelines ?? null;
+            const notFound = !!gr?.universityId && (gr?.mode === "universal_fallback_cached" || gr?.mode === "universal_fallback_searched");
             if (!rec.targetUniversity && !gr) return (
               <p className="text-xs text-dvivid-text-muted">No target university set — the draft uses the Universal SOP Format.</p>
             );
@@ -789,7 +841,10 @@ export default function ProfilerDetailPage() {
                       {guidelineExpanded ? "Hide details" : "Show details"}
                     </button>
                   )}
-                  {rec.targetUniversity && !official && (
+                  {notFound && !rulesOpen && (
+                    <SecondaryButton onClick={() => { setRulesOpen(true); setRulesError(""); }}>Edit Rules</SecondaryButton>
+                  )}
+                  {rec.targetUniversity && !official && !notFound && (
                     <SecondaryButton onClick={checkGuidelines} disabled={guidelineBusy}>
                       {guidelineBusy ? "Checking…" : "Check Official Guidelines"}
                     </SecondaryButton>
@@ -800,6 +855,47 @@ export default function ProfilerDetailPage() {
                     </SecondaryButton>
                   )}
                 </div>
+                {notFound && (
+                  <p className="mt-2 text-xs text-dvivid-text-secondary">
+                    No official SOP page was automatically readable from this university's website (some university sites block automated readers). If you have their official rules, click Edit Rules to save them once for the whole team.
+                  </p>
+                )}
+                {notFound && rulesOpen && (
+                  <div className="mt-3 space-y-2 border-t border-dvivid-border-light pt-3">
+                    <div className="grid grid-cols-3 gap-2">
+                      {([["wordLimitMin", "Min words"], ["wordLimitMax", "Max words"], ["pageLimit", "Max pages"]] as const).map(([k, label]) => (
+                        <label key={k} className="text-[11px] text-dvivid-text-muted">{label}
+                          <input inputMode="numeric" value={rulesForm[k]} disabled={rulesBusy}
+                            onChange={e => setRulesForm(f => ({ ...f, [k]: e.target.value }))}
+                            className="mt-0.5 w-full px-2 py-1.5 border border-dvivid-border rounded-input text-xs focus:outline-none focus:shadow-focus" />
+                        </label>
+                      ))}
+                    </div>
+                    {([
+                      ["requiredTopics", "Required topics / prompts (one per line)"],
+                      ["formattingRules", "Formatting rules (one per line)"],
+                      ["explicitDonts", "Don'ts (one per line)"],
+                      ["summary", "Short note (optional)"],
+                      ["links", "Official page links (optional, one per line)"],
+                    ] as const).map(([k, label]) => (
+                      <label key={k} className="block text-[11px] text-dvivid-text-muted">{label}
+                        <textarea rows={k === "summary" || k === "links" ? 2 : 3} value={rulesForm[k]} disabled={rulesBusy}
+                          onChange={e => setRulesForm(f => ({ ...f, [k]: e.target.value }))}
+                          className="mt-0.5 w-full px-2 py-1.5 border border-dvivid-border rounded-input text-xs focus:outline-none focus:shadow-focus" />
+                      </label>
+                    ))}
+                    {gr.officialDomain && (
+                      <p className="text-[11px] text-dvivid-text-muted">Only links on {gr.officialDomain} are kept.</p>
+                    )}
+                    {rulesError && <p className="text-xs text-dvivid-error" role="alert">{rulesError}</p>}
+                    <div className="flex items-center gap-2">
+                      <PrimaryButton onClick={() => saveRules(gr.universityId, gr)} disabled={rulesBusy}>
+                        {rulesBusy ? "Saving…" : "Save Rules for Team"}
+                      </PrimaryButton>
+                      <SecondaryButton onClick={() => setRulesOpen(false)} disabled={rulesBusy}>Cancel</SecondaryButton>
+                    </div>
+                  </div>
+                )}
                 {official && guidelineExpanded && (
                   <div className="mt-3 space-y-1.5 text-xs text-dvivid-text-secondary">
                     {g?.wordLimitMin || g?.wordLimitMax ? <p>• Word limit: {g.wordLimitMin ?? "?"}–{g.wordLimitMax ?? "?"}</p> : null}

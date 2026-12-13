@@ -424,6 +424,28 @@ async function main() {
     assert.deepEqual(ws.opts.tools[0].filters.allowed_domains, ["stanford.edu"]);
   });
 
+  await check("Edit Rules on NOT_FOUND → team-wide official_cached at 0 calls", async () => {
+    seedDb();
+    const calls: CallRec[] = [];
+    const client = stubOpenAI(() => NOTFOUND_RESULT, calls);
+    const miss = await resolveUniversityGuidelines({ universityName: "Nowhere College", officialDomain: "nowherecollege.edu", client });
+    assert.equal(miss.mode, "universal_fallback_searched");
+    assert.ok(miss.universityId, "NOT_FOUND resolution must carry the row id for Edit Rules");
+    const res = await patchGuideline(req(`/api/profiler/university-guidelines/${miss.universityId}`,
+      authed({ method: "PATCH", ...json({
+        lookupStatus: "FOUND",
+        guidelines: { wordLimitMax: 800, requiredTopics: ["Why Nowhere"], formattingRules: [], explicitDonts: ["No quotes"], summary: "Saved by counselor" },
+        sourceUrls: [{ title: "x", url: "https://admissions.nowherecollege.edu/sop" }, { title: "y", url: "https://quora.com/x" }],
+      }) })), idp(miss.universityId!));
+    assert.equal(res.status, 200);
+    calls.length = 0;
+    const hit = await resolveUniversityGuidelines({ universityName: "Nowhere College", officialDomain: "nowherecollege.edu", client });
+    assert.equal(hit.mode, "official_cached");
+    assert.equal(calls.length, 0, "saved rules must be served with zero OpenAI calls");
+    assert.deepEqual(hit.guidelines.requiredTopics, ["Why Nowhere"]);
+    assert.equal(hit.sourceUrls!.length, 1, "off-domain link stripped");
+  });
+
   // ---------- auth guards ----------
   await check("401 unauthenticated on all guidelines routes", async () => {
     seedDb();
