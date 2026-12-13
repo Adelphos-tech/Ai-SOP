@@ -19,7 +19,7 @@ export interface UniversityPick {
 
 interface Props {
   value: string;
-  onPick: (pick: { name: string; domain: string | null }) => void;
+  onPick: (pick: { name: string; domain: string | null; country?: string | null }) => void;
   placeholder?: string;
   disabled?: boolean;
   id?: string;
@@ -73,7 +73,7 @@ export function UniversityCombobox({ value, onPick, placeholder, disabled, id }:
   const showManual = q.length > 0 && !exactMatch;
 
   function select(u: UniversityPick) {
-    onPick({ name: u.canonicalName, domain: u.officialDomain });
+    onPick({ name: u.canonicalName, domain: u.officialDomain, country: u.country });
     setOpen(false);
     setManualOpen(false);
   }
@@ -90,7 +90,7 @@ export function UniversityCombobox({ value, onPick, placeholder, disabled, id }:
       });
       const data = await res.json();
       if (res.ok && data?.university) {
-        onPick({ name: data.university.canonicalName, domain: data.university.officialDomain ?? null });
+        onPick({ name: data.university.canonicalName, domain: data.university.officialDomain ?? null, country: data.university.country ?? null });
         setOpen(false);
         setManualOpen(false);
         setManualWebsite("");
@@ -119,7 +119,7 @@ export function UniversityCombobox({ value, onPick, placeholder, disabled, id }:
         value={value}
         disabled={disabled}
         placeholder={placeholder ?? "Target university — search worldwide…"}
-        onChange={(e) => { onPick({ name: e.target.value, domain: null }); setOpen(true); setHighlight(0); }}
+        onChange={(e) => { onPick({ name: e.target.value, domain: null, country: null }); setOpen(true); setHighlight(0); }}
         onFocus={() => setOpen(true)}
         onKeyDown={onKeyDown}
       />

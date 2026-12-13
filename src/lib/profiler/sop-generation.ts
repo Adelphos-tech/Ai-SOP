@@ -32,21 +32,77 @@ export interface SopGenerateInput {
 }
 
 export interface SopGenerateResult {
+  /** Word target actually sent to the model (after the official-limit tie-breaker). */
+  appliedWordLimit: number;
   sopText: string | null;
   refusal: boolean;
   usage: { inputTokens: number; outputTokens: number };
   calibrationReport: SopCalibrationReport;
 }
 
+export type DegreeKey = "phd" | "mba" | "graduate" | "undergraduate";
+
+// Short tokens use a word boundary + "no letter follows" guard so "systems",
+// "diploma" or "MBA" can't false-match ms / ma / ba.
+const NOT_LETTER = "(?![a-z])";
+const DEGREE_PATTERNS: [DegreeKey, RegExp][] = [
+  ["phd", new RegExp(`\\bph\\.?\\s?d${NOT_LETTER}|\\bdoctor|\\bd\\.?phil${NOT_LETTER}`)],
+  ["mba", new RegExp(`\\bmba${NOT_LETTER}|\\bemba${NOT_LETTER}|\\bexecutive\\s+mba`)],
+  ["undergraduate", /\bundergrad|\bbachelor/],
+  ["graduate", new RegExp([
+    "\\bgrad(?:uate)?" + NOT_LETTER, "\\bmasters?" , "\\bmaster's", "\\bpost-?\\s?grad",
+    "\\bm\\.?s\\.?" + NOT_LETTER, "\\bm\\.?sc\\.?" + NOT_LETTER, "\\bm\\.?a\\.?" + NOT_LETTER,
+    "\\bm\\.?eng\\.?" + NOT_LETTER, "\\bm\\.?tech\\.?" + NOT_LETTER, "\\bll\\.?m\\.?" + NOT_LETTER,
+    "\\bpg" + NOT_LETTER,
+  ].join("|"))],
+  ["undergraduate", new RegExp([
+    "\\bb\\.?s\\.?" + NOT_LETTER, "\\bb\\.?sc\\.?" + NOT_LETTER, "\\bb\\.?a\\.?" + NOT_LETTER,
+    "\\bb\\.?eng\\.?" + NOT_LETTER, "\\bb\\.?tech\\.?" + NOT_LETTER, "\\bug" + NOT_LETTER,
+    "\\bfirst[-\\s]?year", "\\bfreshman",
+  ].join("|"))],
+];
+
+/** Map a free-text degree level to a degreeNotes key — null when blank/unknown (never guess undergraduate). */
+export function degreeKeyFor(degreeLevel: string | null | undefined): DegreeKey | null {
+  const d = (degreeLevel ?? "").toLowerCase().trim();
+  if (!d) return null;
+  for (const [key, re] of DEGREE_PATTERNS) if (re.test(d)) return key;
+  return null;
+}
+
+const isOfficial = (r: GuidelineResolution | null | undefined) =>
+  !!r && (r.mode === "official_cached" || r.mode === "official_searched_now") && !!r.guidelines;
+
+// Counselor explicitly asked for a specific length / to go past the limit.
+const COUNSELOR_LENGTH_OVERRIDE_RE = /\b\d{3,4}\s*words?\b|\b(?:exceed|ignore|override|beyond|longer than|more than)\b[^.]{0,40}\b(?:limit|words?|length)\b/i;
+
+/**
+ * Word-limit tie-breaker: official university limits are hard bounds. The
+ * counselor's selected target is clamped into [wordLimitMin, wordLimitMax]
+ * unless their instructions explicitly ask for a different length.
+ */
+export function resolveWordTarget(
+  requested: number,
+  resolution: GuidelineResolution | null | undefined,
+  counselorInstructions?: string | null,
+): number {
+  if (!isOfficial(resolution)) return requested;
+  if (counselorInstructions && COUNSELOR_LENGTH_OVERRIDE_RE.test(counselorInstructions)) return requested;
+  const g: any = resolution!.guidelines;
+  const max = typeof g.wordLimitMax === "number" && g.wordLimitMax > 0 ? g.wordLimitMax : null;
+  const min = typeof g.wordLimitMin === "number" && g.wordLimitMin > 0 ? g.wordLimitMin : null;
+  let target = requested;
+  if (max && target > max) target = max;
+  if (min && target < min) target = min;
+  return Math.round(target);
+}
+
 function buildGuidelinesBlock(r: GuidelineResolution | null | undefined, degreeLevel: string | null): string {
   const g: any = r?.guidelines;
-  const official = r && (r.mode === "official_cached" || r.mode === "official_searched_now") && g;
+  const official = isOfficial(r) && r;
   if (official) {
-    const deg = degreeLevel?.toLowerCase() ?? "";
-    const key = deg.includes("phd") || deg.includes("doctor") ? "phd"
-      : deg.includes("mba") ? "mba"
-      : deg.includes("grad") || deg.includes("master") ? "graduate" : "undergraduate";
-    const degNote = g.degreeNotes?.[key] ?? null;
+    const key = degreeKeyFor(degreeLevel);
+    const degNote = key ? g.degreeNotes?.[key] ?? null : null;
     const lines = [
       `UNIVERSITY REQUIREMENTS — official guidelines published by ${r.canonicalName ?? "the target university"}${r.officialDomain ? ` (${r.officialDomain})` : ""}:`,
     ];
@@ -57,6 +113,9 @@ function buildGuidelinesBlock(r: GuidelineResolution | null | undefined, degreeL
     if (g.explicitDonts?.length) lines.push(`- Explicit don'ts: ${g.explicitDonts.join("; ")}`);
     if (degNote) lines.push(`- ${key} degree notes: ${degNote}`);
     if (g.summary) lines.push(`- Summary: ${g.summary}`);
+    if (g.wordLimitMax || g.wordLimitMin || g.pageLimit) {
+      lines.push(`PRIORITY: these official word/page limits are hard bounds and take precedence over targetWordCount${g.wordLimitMax ? ` — never exceed ${g.wordLimitMax} words` : ""} unless counselorInstructions explicitly request a different length.`);
+    }
     lines.push(`Treat these as hard requirements — the SOP must cover the required topics and respect the limits. Never violate the explicit don'ts.`);
     return lines.join("\n");
   }
@@ -95,8 +154,10 @@ export async function generateSop(input: SopGenerateInput): Promise<SopGenerateR
     ? input.answers.map((a, i) => `Q${i + 1}. ${a.prompt}\nA${i + 1}. ${a.answer}`).join("\n\n")
     : null;
 
+  const appliedWordLimit = resolveWordTarget(input.wordLimit, input.guidelineResolution, input.customInstructions);
+
   const userPayload = {
-    targetWordCount: input.wordLimit,
+    targetWordCount: appliedWordLimit,
     targetUniversity: input.targetUniversity,
     targetProgram: input.targetProgram,
     degreeLevel: input.degreeLevel,
@@ -123,10 +184,10 @@ export async function generateSop(input: SopGenerateInput): Promise<SopGenerateR
 
   const refusal = (res?.output ?? []).some((o: any) => o?.type === "refusal")
     || (res?.output ?? []).some((o: any) => (o?.content ?? []).some((c: any) => c?.type === "refusal"));
-  if (refusal) return { sopText: null, refusal: true, usage, calibrationReport };
+  if (refusal) return { appliedWordLimit, sopText: null, refusal: true, usage, calibrationReport };
 
   const sopText = (res?.output_text ?? "").trim();
-  if (!sopText) return { sopText: null, refusal: false, usage, calibrationReport };
+  if (!sopText) return { appliedWordLimit, sopText: null, refusal: false, usage, calibrationReport };
 
-  return { sopText, refusal: false, usage, calibrationReport: evaluateSopCalibration(sopText, tier) };
+  return { appliedWordLimit, sopText, refusal: false, usage, calibrationReport: evaluateSopCalibration(sopText, tier) };
 }

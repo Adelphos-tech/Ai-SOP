@@ -73,7 +73,7 @@ export const IELTS_TIERS: Record<IeltsTierId, IeltsTier> = {
   BAND_8_0_PLUS: {
     id: "BAND_8_0_PLUS",
     label: "Band 8.0+",
-    cefr: "C2 (expert user)",
+    cefr: "C1–C2 (very good–expert user)",
     explanation:
       "Candidate writes at an expert level. The SOP may use a sophisticated, fully fluent register with nuanced phrasing.",
     vocabularyRules: [

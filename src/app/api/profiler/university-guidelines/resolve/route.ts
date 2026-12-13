@@ -17,8 +17,9 @@ export async function POST(request: NextRequest) {
     const body = await request.json().catch(() => ({}));
     const universityName = typeof body?.universityName === "string" ? body.universityName : "";
     const officialDomain = typeof body?.officialDomain === "string" ? body.officialDomain : null;
+    const country = typeof body?.country === "string" && body.country.trim() ? body.country.trim().slice(0, 120) : null;
     const resolution = await resolveUniversityGuidelines({
-      universityName, officialDomain, consultantId: consultant.id,
+      universityName, officialDomain, country, consultantId: consultant.id,
     });
     return jsonNoStore({ resolution });
   } catch (error: any) {

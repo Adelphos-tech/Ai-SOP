@@ -142,6 +142,129 @@ export function isOnDomainUrl(url: string, officialDomain: string): boolean {
   }
 }
 
+// ---------- prose & URL sanitizers ----------
+
+const MD_LINK_RE = /\[([^\]]*)\]\((https?:\/\/[^)\s]*)\)/g;
+const CITATION_GROUP_RE = /\(\s*(?:\[[^\]]*\]\(https?:\/\/[^)\s]*\)[\s,;]*)+\)/g;
+const DOMAIN_LIKE_RE = /^\s*(?:https?:\/\/)?(?:[\w-]+\.)+[a-z]{2,}(?:\/\S*)?\s*$/i;
+
+/**
+ * Strip inline Markdown citations / URLs the model sometimes leaves in
+ * prose — e.g. "… 2 pages. ([ed.stanford.edu](https://ed.stanford.edu/x?utm_source=openai))"
+ * — and tidy the leftover spacing/punctuation.
+ */
+export function cleanProse(input: string): string {
+  if (typeof input !== "string") return input;
+  return input
+    .replace(CITATION_GROUP_RE, "")
+    // [text](url): drop pure domain/URL labels, keep real link text
+    .replace(MD_LINK_RE, (_m, text: string) => (DOMAIN_LIKE_RE.test(text) ? "" : text))
+    .replace(/\(\s*https?:\/\/[^)\s]*\s*\)/g, "")
+    .replace(/https?:\/\/\S+/g, "")
+    .replace(/\(\s*\)/g, "")
+    .replace(/[ \t]{2,}/g, " ")
+    .replace(/[ \t]+([.,;:!?])/g, "$1")
+    .replace(/([.,;])(?:\s*\1)+/g, "$1")
+    .trim();
+}
+
+/** Clean every prose field of a guidelines object, preserving its shape. */
+export function sanitizeGuidelineProse<T>(g: T): T {
+  if (!g || typeof g !== "object") return g;
+  const out: any = { ...(g as any) };
+  if (typeof out.summary === "string") out.summary = cleanProse(out.summary);
+  for (const k of ["formattingRules", "requiredTopics", "explicitDonts"]) {
+    if (Array.isArray(out[k])) {
+      out[k] = out[k].map((x: any) => (typeof x === "string" ? cleanProse(x) : x))
+        .filter((x: any) => typeof x !== "string" || x.length > 0);
+    }
+  }
+  if (out.degreeNotes && typeof out.degreeNotes === "object") {
+    const d: any = { ...out.degreeNotes };
+    for (const k of Object.keys(d)) {
+      if (typeof d[k] === "string") d[k] = cleanProse(d[k]) || null;
+    }
+    out.degreeNotes = d;
+  }
+  return out;
+}
+
+/** Remove OpenAI tracking params (utm_source=openai) and an empty "?". */
+export function cleanUrl(url: string): string {
+  const raw = (url ?? "").trim();
+  try {
+    const u = new URL(raw);
+    if (u.searchParams.get("utm_source") === "openai") u.searchParams.delete("utm_source");
+    return u.toString();
+  } catch {
+    return raw;
+  }
+}
+
+/** Dedupe key: host (case-insensitive) + path without trailing slash + query; no scheme/hash. */
+function urlKey(url: string): string {
+  try {
+    const u = new URL(cleanUrl(url));
+    const path = u.pathname.replace(/\/+$/, "") || "/";
+    return `${u.hostname.toLowerCase()}${path}${u.search}`;
+  } catch {
+    return url.trim().toLowerCase();
+  }
+}
+
+const isTitled = (s: SourceUrl) => {
+  const t = (s.title ?? "").trim();
+  return !!t && !/^https?:\/\//i.test(t) && t !== s.url;
+};
+
+export const MAX_SOURCE_URLS = 8;
+
+/**
+ * Build the saved "Official Source Pages" list: verified on-domain only,
+ * cited pages preferred (fallback list is used only when nothing was cited),
+ * normalized + deduped with titled entries winning, capped at 8.
+ */
+export function curateSourceUrls(
+  lists: { primary: SourceUrl[]; fallback?: SourceUrl[] },
+  domain: string | null,
+  cap = MAX_SOURCE_URLS,
+): SourceUrl[] {
+  const valid = (list: SourceUrl[] | undefined) => (list ?? []).filter((u) => {
+    if (!u || typeof u.url !== "string" || !u.url.trim()) return false;
+    const url = cleanUrl(u.url);
+    return domain ? isOnDomainUrl(url, domain) : /^https?:\/\//i.test(url);
+  });
+  let pool = valid(lists.primary);
+  if (!pool.length) pool = valid(lists.fallback);
+
+  const byKey = new Map<string, SourceUrl>();
+  for (const u of pool) {
+    const url = cleanUrl(u.url);
+    const title = typeof u.title === "string" ? cleanProse(u.title) : "";
+    const entry: SourceUrl = { title: title || url, url };
+    const key = urlKey(url);
+    const prev = byKey.get(key);
+    if (!prev || (!isTitled(prev) && isTitled(entry))) byKey.set(key, entry);
+  }
+  const all = [...byKey.values()];
+  return [...all.filter(isTitled), ...all.filter((x) => !isTitled(x))].slice(0, cap);
+}
+
+let _countryByDomain: Map<string, string> | null = null;
+/** Country for an official domain from the bundled ~10k dataset (or null). */
+export function countryForDomain(domain: string | null | undefined): string | null {
+  const d = normalizeOfficialDomain(domain);
+  if (!d) return null;
+  if (!_countryByDomain) {
+    _countryByDomain = new Map();
+    for (const e of localDirectory()) {
+      const k = normalizeOfficialDomain(e.domain);
+      if (k && e.country && !_countryByDomain.has(k)) _countryByDomain.set(k, e.country);
+    }
+  }
+  return _countryByDomain.get(d) ?? null;
+}
+
 // ---------- universal fallback ----------
 
 /** Used whenever there are no verified official guidelines — never invented. */
@@ -166,11 +289,14 @@ function rowToRecord(r: any): GuidelineRecord {
     id: r.id,
     domainKey: r.domain_key,
     canonicalName: r.canonical_name,
-    country: r.country ?? null,
+    // Read-time backfill + sanitizing: legacy rows look clean without a re-search.
+    country: (typeof r.country === "string" && r.country.trim()) ? r.country : countryForDomain(r.official_domain),
     officialDomain: r.official_domain ?? null,
     lookupStatus: r.lookup_status,
-    guidelines: r.guidelines_json == null ? null : parseJson(r.guidelines_json),
-    sourceUrls: r.source_urls_json == null ? [] : parseJson(r.source_urls_json),
+    guidelines: r.guidelines_json == null ? null : sanitizeGuidelineProse(parseJson(r.guidelines_json)),
+    sourceUrls: r.source_urls_json == null ? [] : curateSourceUrls(
+      { primary: parseJson(r.source_urls_json) ?? [] }, r.official_domain ?? null,
+    ),
     searchModel: r.search_model ?? null,
     createdByConsultantId: r.created_by_consultant_id ?? null,
     createdAt: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at),
@@ -306,6 +432,12 @@ export async function upsertGuideline(input: {
 }): Promise<GuidelineRecord> {
   await ensureGuidelinesTable();
   const pool = getDbPool();
+  input = {
+    ...input,
+    country: (input.country && input.country.trim()) || countryForDomain(input.officialDomain),
+    guidelines: sanitizeGuidelineProse(input.guidelines ?? {}),
+    sourceUrls: curateSourceUrls({ primary: input.sourceUrls ?? [] }, input.officialDomain ?? null),
+  };
   const existing = await findGuidelineByDomainKey(input.domainKey);
   if (existing) {
     await pool.execute(
@@ -360,8 +492,8 @@ export async function updateGuideline(id: string, patch: {
   if (patch.canonicalName !== undefined) { cols.push("canonical_name = ?"); params.push(patch.canonicalName); }
   if (patch.country !== undefined) { cols.push("country = ?"); params.push(patch.country); }
   if (patch.lookupStatus !== undefined) { cols.push("lookup_status = ?"); params.push(patch.lookupStatus); }
-  if (patch.guidelines !== undefined) { cols.push("guidelines_json = ?"); params.push(JSON.stringify(patch.guidelines)); }
-  if (patch.sourceUrls !== undefined) { cols.push("source_urls_json = ?"); params.push(JSON.stringify(patch.sourceUrls)); }
+  if (patch.guidelines !== undefined) { cols.push("guidelines_json = ?"); params.push(JSON.stringify(sanitizeGuidelineProse(patch.guidelines))); }
+  if (patch.sourceUrls !== undefined) { cols.push("source_urls_json = ?"); params.push(JSON.stringify(curateSourceUrls({ primary: patch.sourceUrls }, null))); }
   if (!cols.length) return false;
   params.push(id);
   const [result] = await pool.execute(
@@ -529,12 +661,22 @@ const SEARCH_SYSTEM = (domain: string) => `You extract a university's OFFICIALLY
 You may ONLY use pages hosted on the official domain ${domain} or its subdomains (e.g. gradadmissions.${domain}).
 Extract: word/page limits, formatting rules, required prompts/questions or topics, explicit don'ts, and degree-specific notes (graduate, undergraduate, mba, phd).
 If ${domain} does not publish official SOP guidelines, return hasOfficialGuidelines=false — NEVER guess, infer, or borrow rules from other sites.
-sourceUrls must list ONLY the ${domain} pages actually consulted — never third-party aggregators.`;
+sourceUrls must list ONLY the ${domain} pages actually consulted — never third-party aggregators.
+Write every text field (summary, formattingRules, requiredTopics, explicitDonts, degreeNotes) as clean plain text — NO Markdown links, inline citations or URLs inside the prose. URLs belong ONLY in sourceUrls.`;
 
 interface GuidelineSearchResult {
   data: any | null;
+  /** url_citation annotations — pages the answer actually cites. */
   citedUrls: SourceUrl[];
+  /** web_search_call.action.sources — everything consulted (fallback only). */
+  consultedUrls: SourceUrl[];
   usage: { inputTokens: number; outputTokens: number };
+}
+
+/** Host-guarded, deduped, cited-first source list for a search result. */
+function curateSearchSources(search: GuidelineSearchResult, domain: string): SourceUrl[] {
+  const structured: SourceUrl[] = Array.isArray(search.data?.sourceUrls) ? search.data.sourceUrls : [];
+  return curateSourceUrls({ primary: [...structured, ...search.citedUrls], fallback: search.consultedUrls }, domain);
 }
 
 async function searchOfficialGuidelines(client: OpenAI, domain: string, canonicalName: string): Promise<GuidelineSearchResult> {
@@ -554,30 +696,28 @@ async function searchOfficialGuidelines(client: OpenAI, domain: string, canonica
   usage.inputTokens = res?.usage?.input_tokens ?? 0;
   usage.outputTokens = res?.usage?.output_tokens ?? 0;
 
-  // Collect every URL the model actually consulted: structured sourceUrls
-  // field + url_citation annotations + web_search_call.action.sources.
+  // Cited pages (url_citation annotations) are kept separate from the raw
+  // consulted list (web_search_call.action.sources), which is only a fallback.
   const cited: SourceUrl[] = [];
-  const push = (url: any, title?: any) => {
-    if (typeof url === "string" && url) cited.push({ url, title: typeof title === "string" ? title : url });
+  const consulted: SourceUrl[] = [];
+  const push = (list: SourceUrl[], url: any, title?: any) => {
+    if (typeof url === "string" && url) list.push({ url, title: typeof title === "string" ? title : url });
   };
   for (const item of res?.output ?? []) {
     if (item?.type === "web_search_call") {
-      for (const s of item?.action?.sources ?? []) push(s?.url, s?.title);
+      for (const s of item?.action?.sources ?? []) push(consulted, s?.url, s?.title);
     }
     for (const c of item?.content ?? []) {
       for (const a of c?.annotations ?? []) {
-        if (a?.type === "url_citation") push(a?.url, a?.title);
+        if (a?.type === "url_citation") push(cited, a?.url, a?.title);
       }
     }
   }
 
   const text = res?.output_text ?? "";
-  if (!text) return { data: null, citedUrls: cited, usage };
-  try {
-    return { data: JSON.parse(text), citedUrls: cited, usage };
-  } catch {
-    return { data: null, citedUrls: cited, usage };
-  }
+  let data: any = null;
+  try { data = text ? JSON.parse(text) : null; } catch { data = null; }
+  return { data, citedUrls: cited, consultedUrls: consulted, usage };
 }
 
 // ---------- domain resolution ----------
@@ -680,16 +820,11 @@ async function resolveLocked(domainKey: string, ctx: {
   try {
     search = await searchOfficialGuidelines(client, ctx.domain, ctx.canonicalName);
   } catch {
-    search = { data: null, citedUrls: [], usage: { inputTokens: 0, outputTokens: 0 } };
+    search = { data: null, citedUrls: [], consultedUrls: [], usage: { inputTokens: 0, outputTokens: 0 } };
   }
 
   // ---- mandatory server-side host guard ----
-  const structuredUrls: SourceUrl[] = Array.isArray(search.data?.sourceUrls) ? search.data.sourceUrls : [];
-  const verified = new Map<string, SourceUrl>();
-  for (const u of [...structuredUrls, ...search.citedUrls]) {
-    if (u?.url && isOnDomainUrl(u.url, ctx.domain)) verified.set(u.url, { title: u.title || u.url, url: u.url });
-  }
-  const sourceUrls = [...verified.values()];
+  const sourceUrls = curateSearchSources(search, ctx.domain);
 
   const hasRules = !!search.data?.hasOfficialGuidelines && !!(
     (search.data.requiredTopics?.length ?? 0)
@@ -736,6 +871,7 @@ async function resolveLocked(domainKey: string, ctx: {
 export function resolveUniversityGuidelines(opts: {
   universityName?: string | null;
   officialDomain?: string | null;
+  country?: string | null;
   client?: OpenAI | null;
   consultantId?: string | null;
 }): Promise<GuidelineResolution> {
@@ -758,7 +894,7 @@ export function resolveUniversityGuidelines(opts: {
   const p = (async (): Promise<GuidelineResolution> => {
     let domain = normalizeOfficialDomain(opts.officialDomain);
     let canonicalName = name;
-    let country: string | null = null;
+    let country: string | null = (opts.country && opts.country.trim()) || countryForDomain(domain);
     if (!domain) {
       const guess = await resolveDomainForName(name, opts.client ?? null);
       domain = guess.domain;
@@ -813,11 +949,8 @@ export async function refreshGuideline(id: string): Promise<GuidelineRecord | nu
   if (rec.officialDomain && client) {
     const search = await searchOfficialGuidelines(client, rec.officialDomain, rec.canonicalName).catch(() => null);
     if (search?.data?.hasOfficialGuidelines) {
-      const verified = [...(Array.isArray(search.data.sourceUrls) ? search.data.sourceUrls : []), ...search.citedUrls]
-        .filter((u: any) => u?.url && isOnDomainUrl(u.url, rec.officialDomain!));
+      const verified = curateSearchSources(search, rec.officialDomain);
       if (verified.length) {
-        const seen = new Map<string, SourceUrl>();
-        for (const u of verified) seen.set(u.url, { title: u.title || u.url, url: u.url });
         await updateGuideline(rec.id, {
           lookupStatus: "FOUND",
           guidelines: {
@@ -830,7 +963,7 @@ export async function refreshGuideline(id: string): Promise<GuidelineRecord | nu
             degreeNotes: search.data.degreeNotes ?? {},
             summary: search.data.summary ?? "",
           },
-          sourceUrls: [...seen.values()],
+          sourceUrls: verified,
         });
         emitEvent("profilerUniversitySearch", { university: rec.domainKey, status: "FOUND", reason: "admin_refresh", stage: "profilerUniversitySearch" });
         return getGuidelineById(id);

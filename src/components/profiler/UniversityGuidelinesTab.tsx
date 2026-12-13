@@ -104,6 +104,7 @@ export default function UniversityGuidelinesTab({
   const [lookupOpen, setLookupOpen] = useState(false);
   const [lookupName, setLookupName] = useState("");
   const [lookupDomain, setLookupDomain] = useState<string | null>(null);
+  const [lookupCountry, setLookupCountry] = useState<string | null>(null);
   const [lookupBusy, setLookupBusy] = useState(false);
   const [lookupError, setLookupError] = useState("");
   const [checkingId, setCheckingId] = useState("");
@@ -148,10 +149,10 @@ export default function UniversityGuidelinesTab({
   }), [searched]);
   const visible = filter ? searched.filter((u) => u.lookupStatus === filter) : searched;
 
-  async function resolve(universityName: string, officialDomain: string | null): Promise<string | null> {
+  async function resolve(universityName: string, officialDomain: string | null, country: string | null): Promise<string | null> {
     const res = await fetch("/api/profiler/university-guidelines/resolve", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ universityName, officialDomain }),
+      body: JSON.stringify({ universityName, officialDomain, country }),
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || "We couldn't check this university right now — please try again.");
@@ -163,11 +164,11 @@ export default function UniversityGuidelinesTab({
     if (!name || lookupBusy) return;
     setLookupBusy(true); setLookupError("");
     try {
-      const id = await resolve(name, lookupDomain);
+      const id = await resolve(name, lookupDomain, lookupCountry);
       await load();
       if (id) {
         select(id);
-        setLookupOpen(false); setLookupName(""); setLookupDomain(null);
+        setLookupOpen(false); setLookupName(""); setLookupDomain(null); setLookupCountry(null);
       } else {
         setLookupError("We couldn't save this university — please try again.");
       }
@@ -180,7 +181,7 @@ export default function UniversityGuidelinesTab({
     if (checkingId) return;
     setCheckingId(u.id);
     try {
-      await resolve(u.canonicalName, u.officialDomain);
+      await resolve(u.canonicalName, u.officialDomain, u.country);
       await load();
       select(u.id);
     } catch { /* the row keeps its "Not Checked Yet" state */ }
@@ -238,7 +239,7 @@ export default function UniversityGuidelinesTab({
                 value={lookupName}
                 disabled={lookupBusy}
                 placeholder="Start typing a university name…"
-                onPick={({ name, domain }) => { setLookupName(name); setLookupDomain(domain); }}
+                onPick={({ name, domain, country }) => { setLookupName(name); setLookupDomain(domain); setLookupCountry(country ?? null); }}
               />
             </div>
             <PrimaryButton onClick={findGuidelines} disabled={!lookupName.trim() || lookupBusy}>

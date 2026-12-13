@@ -76,7 +76,8 @@ export async function POST(request: NextRequest, { params }: Params) {
     const sopMeta = {
       generatedAt: new Date().toISOString(),
       wordCount: result.calibrationReport.wordCount,
-      wordLimit,
+      wordLimit: result.appliedWordLimit,
+      requestedWordLimit: wordLimit,
       appliedTier: rec.englishCalibration?.tier ?? "BAND_6_5",
       calibrationReport: result.calibrationReport,
       usedStudentAnswers: includeStudentAnswers && Array.isArray(rec.answers) && rec.answers.length > 0,

@@ -18,6 +18,7 @@ import { POST as generateSopRoute } from "../src/app/api/profiler/profiles/[id]/
 
 import {
   normalizeOfficialDomain, isOnDomainUrl, searchLocalUniversities,
+  cleanProse, cleanUrl, curateSourceUrls, countryForDomain, MAX_SOURCE_URLS,
   resolveUniversityGuidelines, registerManualUniversity,
   upsertGuideline, UNIVERSAL_SOP_GUIDELINES, localDirectory,
 } from "../src/lib/profiler/university-guidelines";
@@ -521,6 +522,140 @@ async function main() {
     const u = (await std.json()).university;
     assert.equal(u.lookupStatus, "NOT_FOUND");
     assert.equal(u.guidelines.wordLimitMax, null);
+  });
+
+  // ---------- polish: prose/URL sanitizer, dedupe, country backfill ----------
+  const CITE = "([ed.stanford.edu](https://ed.stanford.edu/admissions/sop?utm_source=openai))";
+
+  await check("cleanProse strips inline markdown citations + tidies punctuation", () => {
+    assert.equal(cleanProse(`Limit your statement to 2 pages ${CITE}.`), "Limit your statement to 2 pages.");
+    assert.equal(cleanProse(`Explain fit [stanford.edu](https://stanford.edu/x) with faculty.`), "Explain fit with faculty.");
+    assert.equal(cleanProse(`See the [GSE application guide](https://ed.stanford.edu/g) for details.`), "See the GSE application guide for details.");
+    assert.equal(cleanProse(`One page (https://stanford.edu/a?utm_source=openai) only , please`), "One page only, please");
+    assert.equal(cleanProse("Plain text stays plain."), "Plain text stays plain.");
+  });
+
+  await check("cleanUrl + curateSourceUrls: utm/#page stripped, titled wins, cited-first, cap 8", () => {
+    assert.equal(cleanUrl("https://stanford.edu/a?utm_source=openai"), "https://stanford.edu/a");
+    assert.equal(cleanUrl("https://stanford.edu/a?x=1&utm_source=openai"), "https://stanford.edu/a?x=1");
+    const out = curateSourceUrls({
+      primary: [
+        { title: "https://ED.stanford.edu/sop/?utm_source=openai", url: "https://ED.stanford.edu/sop/?utm_source=openai" },
+        { title: "Statement of Purpose — GSE", url: "https://ed.stanford.edu/sop#page=2" },
+        { title: "Evil", url: "https://stanford.edu.evil.com/x" },
+      ],
+      fallback: [{ title: "Interviews", url: "https://ed.stanford.edu/interviews" }],
+    }, "stanford.edu");
+    assert.equal(out.length, 1, "raw + titled collapse; fallback ignored when cited exists");
+    assert.equal(out[0].title, "Statement of Purpose — GSE");
+    assert.ok(!out[0].url.includes("utm_source"));
+    const many = Array.from({ length: 20 }, (_, i) => ({ title: `Page ${i}`, url: `https://stanford.edu/p${i}` }));
+    assert.equal(curateSourceUrls({ primary: [] , fallback: many }, "stanford.edu").length, MAX_SOURCE_URLS);
+  });
+
+  await check("live search save: clean prose, deduped titled cited links, consulted list excluded", async () => {
+    seedDb();
+    const data = JSON.parse(FOUND_RESULT);
+    data.summary = `Stanford wants a focused SOP of 1–2 pages ${CITE}.`;
+    data.requiredTopics = [`Why Stanford ${CITE}`, "Research fit"];
+    data.degreeNotes.graduate = `Address research fit ([stanford.edu](https://stanford.edu/g?utm_source=openai))`;
+    data.sourceUrls = [
+      { title: "https://gradadmissions.stanford.edu/sop?utm_source=openai", url: "https://gradadmissions.stanford.edu/sop?utm_source=openai" },
+      { title: "Shiksha", url: "https://shiksha.com/x" },
+    ];
+    const consulted = Array.from({ length: 15 }, (_, i) => ({ type: "url", url: `https://stanford.edu/raw-${i}`, title: `Raw ${i}` }));
+    const calls: CallRec[] = [];
+    const client = stubOpenAI(() => ({
+      output_text: JSON.stringify(data),
+      output: [
+        { type: "web_search_call", action: { type: "search", sources: consulted } },
+        { type: "message", content: [{ type: "output_text", annotations: [
+          { type: "url_citation", title: "Graduate SOP Guidelines", url: "https://gradadmissions.stanford.edu/sop/#page=2" },
+          { type: "url_citation", title: "Reddit thread", url: "https://reddit.com/r/x" },
+        ] }] },
+      ],
+      usage: { input_tokens: 5, output_tokens: 5 },
+    }), calls);
+    const r = await resolveUniversityGuidelines({ universityName: "Stanford University", officialDomain: "stanford.edu", client });
+    assert.equal(r.mode, "official_searched_now");
+    assert.equal(r.sourceUrls!.length, 1, "raw structured + titled citation → 1 entry; consulted excluded");
+    assert.equal(r.sourceUrls![0].title, "Graduate SOP Guidelines");
+    assert.ok(!r.sourceUrls![0].url.includes("utm_source"));
+    const g: any = r.guidelines;
+    assert.equal(g.summary, "Stanford wants a focused SOP of 1–2 pages.");
+    assert.deepEqual(g.requiredTopics, ["Why Stanford", "Research fit"]);
+    assert.equal(g.degreeNotes.graduate, "Address research fit");
+    assert.equal(r.country, "United States", "country backfilled from local dataset");
+    // persisted row is clean too
+    const raw: any = Object.values((globalThis as any).__MOCK_DB.univGuidelines)[0];
+    assert.ok(!String(raw.guidelines_json).includes("](http"));
+    assert.ok(!String(raw.source_urls_json).includes("utm_source"));
+    assert.equal(raw.country, "United States");
+  });
+
+  await check("live search: no cited links → falls back to consulted sources (max 8)", async () => {
+    seedDb();
+    const data = JSON.parse(FOUND_RESULT);
+    data.sourceUrls = [];
+    const consulted = Array.from({ length: 12 }, (_, i) => ({ type: "url", url: `https://stanford.edu/raw-${i}?utm_source=openai` }));
+    const client = stubOpenAI(() => ({
+      output_text: JSON.stringify(data),
+      output: [{ type: "web_search_call", action: { sources: consulted } }],
+      usage: { input_tokens: 1, output_tokens: 1 },
+    }), []);
+    const r = await resolveUniversityGuidelines({ universityName: "Stanford University", officialDomain: "stanford.edu", client });
+    assert.equal(r.sourceUrls!.length, 8);
+    assert.ok(r.sourceUrls!.every(u => !u.url.includes("utm_source")));
+  });
+
+  await check("legacy cached row is sanitized + country backfilled on READ (no re-search)", async () => {
+    seedDb();
+    (globalThis as any).__MOCK_DB.univGuidelines["legacy-1"] = {
+      id: "legacy-1", domain_key: "stanford.edu", canonical_name: "Stanford University",
+      country: null, official_domain: "stanford.edu", lookup_status: "FOUND",
+      guidelines_json: JSON.stringify({
+        summary: `Keep it to 2 pages ${CITE}.`, wordLimitMin: null, wordLimitMax: 1000, pageLimit: 2,
+        formattingRules: [`12pt font ${CITE}`], requiredTopics: ["Why Stanford"], explicitDonts: [`Don't exceed 2 pages ${CITE}`],
+        degreeNotes: { graduate: `Research fit ${CITE}`, undergraduate: null, mba: null, phd: null },
+      }),
+      source_urls_json: JSON.stringify([
+        { title: "https://ed.stanford.edu/sop?utm_source=openai", url: "https://ed.stanford.edu/sop?utm_source=openai" },
+        { title: "SOP guide", url: "https://ed.stanford.edu/sop/" },
+        ...Array.from({ length: 12 }, (_, i) => ({ title: `Page ${i}`, url: `https://stanford.edu/p${i}` })),
+      ]),
+      search_model: "gpt-x", created_by_consultant_id: null, created_at: new Date(), updated_at: new Date(),
+    };
+    const res = await getGuideline(req("/api/profiler/university-guidelines/legacy-1", authed()), idp("legacy-1"));
+    const u = (await res.json()).university;
+    assert.equal(u.country, "United States");
+    assert.equal(u.guidelines.summary, "Keep it to 2 pages.");
+    assert.deepEqual(u.guidelines.formattingRules, ["12pt font"]);
+    assert.deepEqual(u.guidelines.explicitDonts, ["Don't exceed 2 pages"]);
+    assert.equal(u.guidelines.degreeNotes.graduate, "Research fit");
+    assert.equal(u.sourceUrls.length, 8);
+    assert.equal(u.sourceUrls[0].title, "SOP guide", "titled entry replaced the raw duplicate");
+    assert.ok(u.sourceUrls.every((x: any) => !x.url.includes("utm_source")));
+    // SOP generation reads the same clean record — 0 calls, clean prompt data
+    const calls: CallRec[] = [];
+    const r = await resolveUniversityGuidelines({ universityName: "Stanford University", officialDomain: "stanford.edu", client: stubOpenAI(() => "", calls) });
+    assert.equal(r.mode, "official_cached");
+    assert.equal(calls.length, 0);
+    assert.ok(!JSON.stringify(r.guidelines).includes("](http"));
+  });
+
+  await check("country: persisted from combobox via resolve route; backfilled when absent", async () => {
+    seedDb();
+    assert.equal(countryForDomain("https://www.MIT.edu/"), "United States");
+    assert.equal(countryForDomain("unknown-place.zz"), null);
+    stubOpenAI(() => NOTFOUND_RESULT, []);
+    const res = await resolveRoute(req("/api/profiler/university-guidelines/resolve", authed({ method: "POST", ...json({
+      universityName: "Tiny Polytechnic", officialDomain: "tinypoly.edu.zz", country: "Atlantis",
+    }) })));
+    assert.equal(res.status, 200);
+    const row: any = Object.values((globalThis as any).__MOCK_DB.univGuidelines).find((x: any) => x.domain_key === "tinypoly.edu.zz");
+    assert.equal(row.country, "Atlantis");
+    const rec = await upsertGuideline({ domainKey: "mit.edu", canonicalName: "MIT", officialDomain: "mit.edu", lookupStatus: "PENDING", guidelines: {}, sourceUrls: [] });
+    assert.equal(rec.country, "United States");
   });
 
   // ---------- auth guards ----------

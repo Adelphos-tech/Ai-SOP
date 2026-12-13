@@ -20,6 +20,8 @@ import {
   calibrationDisplayBasis, computeEnglishCalibration, evaluateSopCalibration,
 } from "../src/lib/profiler/ielts-calibration";
 import { getOpenAIClient } from "../src/lib/ai/openai-client";
+import { generateSop, degreeKeyFor, resolveWordTarget } from "../src/lib/profiler/sop-generation";
+import { IELTS_TIERS } from "../src/lib/profiler/ielts-calibration";
 
 let pass = 0, fail = 0;
 async function check(name: string, fn: () => void | Promise<void>) {
@@ -316,6 +318,82 @@ async function main() {
     assert.equal(calibrationDisplayBasis(toefl), "Estimated from TOEFL iBT Writing 24");
     const ielts = computeEnglishCalibration({ subScores: { test: "IELTS", writing: 6.0, overall: 7.0 } });
     assert.equal(calibrationDisplayBasis(ielts), "IELTS Writing 6.0");
+  });
+
+  // ---------- guidelines polish: degree matcher, word-limit priority, CEFR ----------
+  await check("degreeKeyFor: accurate matching, null when blank/unknown (no undergraduate leak)", () => {
+    for (const d of ["MS in Computer Science", "M.Sc. Data Science", "MA Economics", "PG Diploma", "Master's", "Postgraduate", "LL.M", "M.Tech", "MEng"]) {
+      assert.equal(degreeKeyFor(d), "graduate", d);
+    }
+    for (const d of ["B.Tech", "Undergraduate", "BSc Physics", "BA History", "Bachelor of Arts", "Freshman"]) {
+      assert.equal(degreeKeyFor(d), "undergraduate", d);
+    }
+    for (const d of ["PhD", "Ph.D. Physics", "Doctoral", "DPhil"]) assert.equal(degreeKeyFor(d), "phd", d);
+    for (const d of ["MBA", "Executive MBA", "EMBA"]) assert.equal(degreeKeyFor(d), "mba", d);
+    for (const d of [null, undefined, "", "   ", "Certificate", "Diploma", "Information Systems", "Mass Communication"]) {
+      assert.equal(degreeKeyFor(d as any), null, String(d));
+    }
+  });
+
+  const officialRes = (g: any): any => ({
+    mode: "official_cached", canonicalName: "Stanford University", officialDomain: "stanford.edu",
+    guidelines: {
+      wordLimitMin: null, wordLimitMax: null, pageLimit: null, formattingRules: [], requiredTopics: ["Why Stanford"],
+      explicitDonts: [], degreeNotes: { undergraduate: "COMMON APP ESSAY RULES", graduate: "Name a faculty member", mba: null, phd: null },
+      summary: "", ...g,
+    },
+    sourceUrls: [],
+  });
+
+  await check("resolveWordTarget: official max/min are hard bounds; explicit counselor override wins", () => {
+    const res = officialRes({ wordLimitMax: 500 });
+    assert.equal(resolveWordTarget(900, res, null), 500);
+    assert.equal(resolveWordTarget(400, res, null), 400);
+    assert.equal(resolveWordTarget(900, res, "Keep it warm and personal"), 500, "unrelated instructions don't override");
+    assert.equal(resolveWordTarget(900, res, "Please write 900 words"), 900);
+    assert.equal(resolveWordTarget(900, res, "It's fine to exceed the word limit"), 900);
+    assert.equal(resolveWordTarget(400, officialRes({ wordLimitMin: 600, wordLimitMax: 1000 }), null), 600);
+    assert.equal(resolveWordTarget(900, { mode: "universal_fallback_cached", guidelines: {} } as any, null), 900);
+    assert.equal(resolveWordTarget(900, null, null), 900);
+  });
+
+  const captureSop = async (opts: { degreeLevel: string | null; resolution: any; wordLimit?: number; customInstructions?: string | null }) => {
+    let captured: any = null;
+    const client: any = {
+      responses: { create: async (o: any) => { captured = o; return { output: [], output_text: "Draft SOP text.", usage: { input_tokens: 1, output_tokens: 1 } }; } },
+    };
+    const r = await generateSop({
+      client, profile: {}, brief: {}, answers: null,
+      englishCalibration: { tier: "BAND_7_0_7_5" } as any,
+      targetUniversity: "Stanford University", targetProgram: "MS CS", degreeLevel: opts.degreeLevel,
+      wordLimit: opts.wordLimit ?? 900, customInstructions: opts.customInstructions ?? null,
+      includeStudentAnswers: false, guidelineResolution: opts.resolution,
+    });
+    return { sys: captured.input[0].content[0].text as string, payload: JSON.parse(captured.input[1].content[0].text), result: r };
+  };
+
+  await check("generateSop: university wordLimitMax 500 beats default 900 + PRIORITY clause", async () => {
+    const { sys, payload, result } = await captureSop({ degreeLevel: "MS in Computer Science", resolution: officialRes({ wordLimitMax: 500 }) });
+    assert.equal(payload.targetWordCount, 500);
+    assert.equal(result.appliedWordLimit, 500);
+    assert.match(sys, /PRIORITY: these official word\/page limits are hard bounds .* never exceed 500 words/);
+    const override = await captureSop({ degreeLevel: "MS", resolution: officialRes({ wordLimitMax: 500 }), customInstructions: "Write about 900 words" });
+    assert.equal(override.payload.targetWordCount, 900);
+  });
+
+  await check("generateSop: graduate notes for MS; blank/unknown degree omits degree notes", async () => {
+    const ms = await captureSop({ degreeLevel: "MS in Computer Science", resolution: officialRes({}) });
+    assert.match(ms.sys, /- graduate degree notes: Name a faculty member/);
+    assert.doesNotMatch(ms.sys, /COMMON APP/);
+    for (const degreeLevel of [null, "", "Certificate"]) {
+      const r = await captureSop({ degreeLevel, resolution: officialRes({}) });
+      assert.doesNotMatch(r.sys, /degree notes:/, String(degreeLevel));
+      assert.doesNotMatch(r.sys, /COMMON APP/, String(degreeLevel));
+    }
+  });
+
+  await check("IELTS 8.0+ CEFR label is C1–C2", () => {
+    assert.equal(IELTS_TIERS.BAND_8_0_PLUS.cefr, "C1–C2 (very good–expert user)");
   });
 
   console.log(`\n${pass} passed, ${fail} failed`);
