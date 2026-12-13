@@ -12,7 +12,7 @@ import { GET as searchUniversities } from "../src/app/api/profiler/universities/
 import { POST as manualUniversity } from "../src/app/api/profiler/universities/manual/route";
 import { GET as listGuidelines } from "../src/app/api/profiler/university-guidelines/route";
 import { POST as resolveRoute } from "../src/app/api/profiler/university-guidelines/resolve/route";
-import { PATCH as patchGuideline } from "../src/app/api/profiler/university-guidelines/[id]/route";
+import { GET as getGuideline, PATCH as patchGuideline } from "../src/app/api/profiler/university-guidelines/[id]/route";
 import { POST as refreshGuidelineRoute } from "../src/app/api/profiler/university-guidelines/[id]/refresh/route";
 import { POST as generateSopRoute } from "../src/app/api/profiler/profiles/[id]/generate-sop/route";
 
@@ -446,6 +446,83 @@ async function main() {
     assert.equal(hit.sourceUrls!.length, 1, "off-domain link stripped");
   });
 
+  await check("PATCH full structured update + GET detail (plain DTO)", async () => {
+    seedDb();
+    const rec = await upsertGuideline({ domainKey: "mit.edu", canonicalName: "MIT", country: "United States", officialDomain: "mit.edu", lookupStatus: "NOT_FOUND", guidelines: {}, sourceUrls: [] });
+    const res = await patchGuideline(req(`/api/profiler/university-guidelines/${rec.id}`, authed({ method: "PATCH", ...json({
+      lookupStatus: "FOUND",
+      guidelines: {
+        summary: "  MIT wants a focused statement.  ",
+        wordLimitMin: 500, wordLimitMax: "1000", pageLimit: "2",
+        formattingRules: ["12pt font", "  ", 42],
+        requiredTopics: ["Research interests", "Why MIT"],
+        explicitDonts: ["No resume repetition"],
+        degreeNotes: { graduate: "Name faculty", phd: "  ", mba: null, bogus: "dropped" },
+      },
+      sourceUrls: [
+        { title: "Grad SOP", url: "https://gradadmissions.mit.edu/sop" },
+        { title: "Lookalike", url: "https://mit.edu.evil.com/x" },
+        { title: "Agg", url: "https://shiksha.com/mit" },
+      ],
+    }) })), idp(rec.id));
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    const u = body.university;
+    assert.equal(u.lookupStatus, "FOUND");
+    assert.equal(u.guidelines.summary, "MIT wants a focused statement.");
+    assert.equal(u.guidelines.wordLimitMin, 500);
+    assert.equal(u.guidelines.wordLimitMax, 1000, "numeric string accepted");
+    assert.equal(u.guidelines.pageLimit, 2);
+    assert.deepEqual(u.guidelines.formattingRules, ["12pt font"]);
+    assert.deepEqual(u.guidelines.requiredTopics, ["Research interests", "Why MIT"]);
+    assert.deepEqual(u.guidelines.explicitDonts, ["No resume repetition"]);
+    assert.deepEqual(u.guidelines.degreeNotes, { undergraduate: null, graduate: "Name faculty", mba: null, phd: null });
+    assert.deepEqual(u.sourceUrls.map((x: any) => x.url), ["https://gradadmissions.mit.edu/sop"]);
+    assert.equal(body.droppedLinks, 2);
+    // No internal fields leak to the client
+    assert.equal(u.domainKey, undefined);
+    assert.equal(u.domain_key, undefined);
+    assert.equal(u.createdByConsultantId, undefined);
+
+    const got = await getGuideline(req(`/api/profiler/university-guidelines/${rec.id}`, authed()), idp(rec.id));
+    assert.equal(got.status, 200);
+    const g = (await got.json()).university;
+    assert.equal(g.guidelines.wordLimitMax, 1000);
+    assert.equal(g.domainKey, undefined);
+    assert.equal((await getGuideline(req("/api/profiler/university-guidelines/missing", authed()), idp("missing"))).status, 404);
+
+    // Saved rules flow into the once-forever cache at 0 calls
+    const calls: CallRec[] = [];
+    const client = stubOpenAI(() => FOUND_RESULT, calls);
+    const r = await resolveUniversityGuidelines({ universityName: "MIT", officialDomain: "mit.edu", client });
+    assert.equal(r.mode, "official_cached");
+    assert.equal(calls.length, 0);
+    assert.equal((r.guidelines as any).degreeNotes.graduate, "Name faculty");
+
+    // List endpoint returns the same plain DTO
+    const list = (await (await listGuidelines(req("/api/profiler/university-guidelines", authed()))).json()).universities;
+    assert.equal(list[0].domainKey, undefined);
+    assert.equal(list[0].guidelines.pageLimit, 2);
+  });
+
+  await check("PATCH guards: Official Rules need a concrete rule; bad limits rejected", async () => {
+    seedDb();
+    const rec = await upsertGuideline({ domainKey: "yale.edu", canonicalName: "Yale", officialDomain: "yale.edu", lookupStatus: "NOT_FOUND", guidelines: {}, sourceUrls: [] });
+    const patch = (body: any) => patchGuideline(req(`/api/profiler/university-guidelines/${rec.id}`, authed({ method: "PATCH", ...json(body) })), idp(rec.id));
+    const noRules = await patch({ lookupStatus: "FOUND", guidelines: { summary: "Only a note" } });
+    assert.equal(noRules.status, 400);
+    assert.equal((await noRules.json()).code, "NO_RULES");
+    assert.equal((await patch({ guidelines: { wordLimitMax: -5 } })).status, 400);
+    assert.equal((await patch({ guidelines: { pageLimit: "two" } })).status, 400);
+    assert.equal((await patch({ guidelines: { wordLimitMin: 900, wordLimitMax: 500 } })).status, 400);
+    // Switching to Standard Format with no rules is fine, and limits can be cleared
+    const std = await patch({ lookupStatus: "NOT_FOUND", guidelines: { summary: "Use standard", wordLimitMax: null } });
+    assert.equal(std.status, 200);
+    const u = (await std.json()).university;
+    assert.equal(u.lookupStatus, "NOT_FOUND");
+    assert.equal(u.guidelines.wordLimitMax, null);
+  });
+
   // ---------- auth guards ----------
   await check("401 unauthenticated on all guidelines routes", async () => {
     seedDb();
@@ -454,6 +531,7 @@ async function main() {
     assert.equal((await listGuidelines(req("/api/profiler/university-guidelines"))).status, 401);
     assert.equal((await resolveRoute(req("/api/profiler/university-guidelines/resolve", { method: "POST", ...json({ universityName: "X" }) }))).status, 401);
     assert.equal((await patchGuideline(req("/api/profiler/university-guidelines/id-1", { method: "PATCH", ...json({}) }), idp("id-1"))).status, 401);
+    assert.equal((await getGuideline(req("/api/profiler/university-guidelines/id-1"), idp("id-1"))).status, 401);
     assert.equal((await refreshGuidelineRoute(req("/api/profiler/university-guidelines/id-1/refresh", { method: "POST" }), idp("id-1"))).status, 401);
   });
 

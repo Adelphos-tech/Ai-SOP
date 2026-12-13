@@ -1,11 +1,17 @@
 // ============================================================
-// PATCH /api/profiler/university-guidelines/[id] — manual edit of
-// a cached row (notes, name, status). 0 OpenAI tokens.
+// GET / PATCH /api/profiler/university-guidelines/[id]
+// GET   — one saved university's rules (detail view).
+// PATCH — counselor edits to the saved rules / rule type. 0 OpenAI
+//         tokens. Source links are only ever kept when they live on
+//         the university's own official domain.
 // ============================================================
 import { NextRequest } from "next/server";
 import { AuthError, authErrorResponse } from "@/lib/auth/consultant-session";
 import { jsonNoStore, requireUser } from "@/lib/auth/rbac";
-import { getGuidelineById, updateGuideline, isOnDomainUrl } from "@/lib/profiler/university-guidelines";
+import {
+  getGuidelineById, updateGuideline, isOnDomainUrl, guidelineDto,
+  normalizeGuidelines, hasConcreteRules,
+} from "@/lib/profiler/university-guidelines";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -13,7 +19,33 @@ export const dynamic = "force-dynamic";
 type Params = { params: Promise<{ id: string }> };
 
 const STATUSES = new Set(["PENDING", "FOUND", "NOT_FOUND"]);
-const strArr = (v: any) => (Array.isArray(v) ? v.filter((s) => typeof s === "string").slice(0, 30) : undefined);
+const MAX_ITEMS = 30;
+const MAX_TEXT = 4000;
+
+const cleanList = (v: any) => (Array.isArray(v)
+  ? v.filter((s) => typeof s === "string" && s.trim()).map((s: string) => s.trim().slice(0, 500)).slice(0, MAX_ITEMS)
+  : undefined);
+/** number | numeric string | null → number | null; anything else → undefined (leave as is). */
+const cleanNum = (v: any): number | null | undefined => {
+  if (v === null || v === "") return null;
+  const n = typeof v === "string" ? Number(v.trim()) : v;
+  return typeof n === "number" && Number.isFinite(n) && n > 0 ? Math.round(n * 10) / 10 : undefined;
+};
+const cleanNote = (v: any) => (typeof v === "string" && v.trim() ? v.trim().slice(0, MAX_TEXT) : null);
+
+export async function GET(request: NextRequest, { params }: Params) {
+  try {
+    await requireUser(request);
+    const { id } = await params;
+    const rec = await getGuidelineById(id);
+    if (!rec) return jsonNoStore({ error: "University not found.", code: "NOT_FOUND" }, { status: 404 });
+    return jsonNoStore({ university: guidelineDto(rec) });
+  } catch (error: any) {
+    if (error instanceof AuthError) return authErrorResponse(error);
+    console.error("guideline get error:", error);
+    return jsonNoStore({ error: "Failed to load this university.", code: "GET_ERROR" }, { status: 500 });
+  }
+}
 
 export async function PATCH(request: NextRequest, { params }: Params) {
   try {
@@ -32,36 +64,63 @@ export async function PATCH(request: NextRequest, { params }: Params) {
     if (body.country !== undefined) patch.country = typeof body.country === "string" && body.country.trim() ? body.country.trim() : null;
     if (body.lookupStatus !== undefined && STATUSES.has(body.lookupStatus)) patch.lookupStatus = body.lookupStatus;
 
-    if (body.guidelines !== undefined && typeof body.guidelines === "object") {
+    let merged = normalizeGuidelines(existing.guidelines);
+    if (body.guidelines !== undefined && body.guidelines && typeof body.guidelines === "object") {
       const g = body.guidelines;
-      patch.guidelines = {
-        ...(existing.guidelines ?? {}),
-        ...(typeof g.summary === "string" ? { summary: g.summary.slice(0, 4000) } : {}),
-        ...(strArr(g.formattingRules) ? { formattingRules: strArr(g.formattingRules) } : {}),
-        ...(strArr(g.requiredTopics) ? { requiredTopics: strArr(g.requiredTopics) } : {}),
-        ...(strArr(g.explicitDonts) ? { explicitDonts: strArr(g.explicitDonts) } : {}),
-        ...(g.degreeNotes && typeof g.degreeNotes === "object" ? { degreeNotes: g.degreeNotes } : {}),
-        ...(typeof g.wordLimitMin === "number" || g.wordLimitMin === null ? { wordLimitMin: g.wordLimitMin } : {}),
-        ...(typeof g.wordLimitMax === "number" || g.wordLimitMax === null ? { wordLimitMax: g.wordLimitMax } : {}),
-        ...(typeof g.pageLimit === "number" || g.pageLimit === null ? { pageLimit: g.pageLimit } : {}),
-      };
+      const next = { ...merged, degreeNotes: { ...merged.degreeNotes } };
+      if (typeof g.summary === "string") next.summary = g.summary.trim().slice(0, MAX_TEXT);
+      for (const k of ["formattingRules", "requiredTopics", "explicitDonts"] as const) {
+        const list = cleanList(g[k]);
+        if (list) next[k] = list;
+      }
+      for (const k of ["wordLimitMin", "wordLimitMax", "pageLimit"] as const) {
+        if (g[k] === undefined) continue;
+        const n = cleanNum(g[k]);
+        if (n === undefined) {
+          return jsonNoStore({ error: "Word and page limits must be positive numbers.", code: "BAD_LIMIT" }, { status: 400 });
+        }
+        next[k] = n;
+      }
+      if (next.wordLimitMin && next.wordLimitMax && next.wordLimitMin > next.wordLimitMax) {
+        return jsonNoStore({ error: "Minimum words can't be more than maximum words.", code: "BAD_LIMIT" }, { status: 400 });
+      }
+      if (g.degreeNotes && typeof g.degreeNotes === "object") {
+        for (const k of ["undergraduate", "graduate", "mba", "phd"] as const) {
+          if (g.degreeNotes[k] !== undefined) next.degreeNotes[k] = cleanNote(g.degreeNotes[k]);
+        }
+      }
+      merged = next;
+      patch.guidelines = merged;
     }
 
-    // sourceUrls may only ever point at the official domain itself.
+    // Saving as "Official University Rules" requires at least one concrete rule.
+    if (patch.lookupStatus === "FOUND" && !hasConcreteRules(merged)) {
+      return jsonNoStore({
+        error: "Add at least one rule — a length limit, something to include, a formatting rule or something to avoid.",
+        code: "NO_RULES",
+      }, { status: 400 });
+    }
+
+    // Source links may only ever point at the official domain itself.
+    let droppedLinks = 0;
     if (Array.isArray(body.sourceUrls)) {
-      const clean = body.sourceUrls
-        .filter((u: any) => u && typeof u.url === "string")
-        .filter((u: any) => !existing.officialDomain || isOnDomainUrl(u.url, existing.officialDomain))
-        .slice(0, 20)
-        .map((u: any) => ({ title: typeof u.title === "string" ? u.title : u.url, url: u.url }));
-      patch.sourceUrls = clean;
+      const seen = new Map<string, { title: string; url: string }>();
+      for (const u of body.sourceUrls) {
+        if (!u || typeof u.url !== "string") continue;
+        const url = u.url.trim();
+        const ok = existing.officialDomain ? isOnDomainUrl(url, existing.officialDomain) : /^https?:\/\//i.test(url);
+        if (!ok) { droppedLinks++; continue; }
+        if (seen.size < 20) seen.set(url, { title: typeof u.title === "string" && u.title.trim() ? u.title.trim() : url, url });
+      }
+      patch.sourceUrls = [...seen.values()];
     }
 
     if (!Object.keys(patch).length) {
       return jsonNoStore({ error: "Nothing to update.", code: "EMPTY_PATCH" }, { status: 400 });
     }
     await updateGuideline(id, patch);
-    return jsonNoStore({ university: await getGuidelineById(id) });
+    const rec = await getGuidelineById(id);
+    return jsonNoStore({ university: guidelineDto(rec!), droppedLinks });
   } catch (error: any) {
     if (error instanceof AuthError) return authErrorResponse(error);
     console.error("guideline patch error:", error);

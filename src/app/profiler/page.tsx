@@ -15,8 +15,8 @@ import {
   validateProfilerFiles, type ProfilerFileRejection,
 } from "@/lib/profiler/file-validation";
 import { useVisibilityPolling } from "@/lib/profiler/use-visibility-polling";
-import { fetchCurrentConsultant } from "@/lib/auth/use-current-consultant";
 import { UniversityCombobox } from "@/components/profiler/UniversityCombobox";
+import UniversityGuidelinesTab from "@/components/profiler/UniversityGuidelinesTab";
 
 interface ProfileRow {
   id: string;
@@ -105,28 +105,42 @@ export default function ProfilerPage() {
   const [analyzeError, setAnalyzeError] = useState("");
   const inputRef = useRef<HTMLInputElement>(null);
 
-  const [cacheOpen, setCacheOpen] = useState(false);
-  const [cacheItems, setCacheItems] = useState<any[]>([]);
-  const [cacheQ, setCacheQ] = useState("");
-  const [cacheBusy, setCacheBusy] = useState("");
-  const [isAdmin, setIsAdmin] = useState(false);
+  // ---- Two-tab workspace, synced to ?tab=guidelines(&university=<id>) ----
+  type View = "profiles" | "guidelines";
+  const [view, setView] = useState<View>("profiles");
+  const [urlUniversityId, setUrlUniversityId] = useState<string | null>(null);
+  const [urlReady, setUrlReady] = useState(false);
+  const [guidelineCount, setGuidelineCount] = useState<number | null>(null);
 
-  const loadCache = useCallback(async (q: string) => {
-    try {
-      const res = await fetch(`/api/profiler/university-guidelines${q.trim() ? `?q=${encodeURIComponent(q.trim())}` : ""}`);
-      const data = res.ok ? await res.json() : null;
-      setCacheItems(Array.isArray(data?.universities) ? data.universities : []);
-    } catch { /* modal stays quiet */ }
+  const writeUrl = useCallback((nextView: View, universityId: string | null) => {
+    const params = new URLSearchParams(window.location.search);
+    if (nextView === "guidelines") params.set("tab", "guidelines"); else params.delete("tab");
+    if (nextView === "guidelines" && universityId) params.set("university", universityId); else params.delete("university");
+    const qs = params.toString();
+    window.history.replaceState(null, "", `${window.location.pathname}${qs ? `?${qs}` : ""}`);
   }, []);
 
   useEffect(() => {
-    loadCache(""); // initial count for the header button
-    fetchCurrentConsultant().then((c) => setIsAdmin(c?.role === "ADMIN"));
-  }, [loadCache]);
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("tab") === "guidelines") {
+      setView("guidelines");
+      setUrlUniversityId(params.get("university"));
+    }
+    setUrlReady(true);
+    // Live count for the tab label, even before the tab is opened.
+    fetch("/api/profiler/university-guidelines")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => { if (Array.isArray(d?.universities)) setGuidelineCount(d.universities.length); })
+      .catch(() => {});
+  }, []);
 
-  useEffect(() => {
-    if (cacheOpen) loadCache(cacheQ);
-  }, [cacheOpen, cacheQ, loadCache]);
+  const switchView = (next: View) => {
+    setView(next);
+    setUrlUniversityId(null);
+    writeUrl(next, null);
+  };
+  const onSelectUniversity = useCallback((id: string | null) => writeUrl("guidelines", id), [writeUrl]);
+  const onGuidelineCount = useCallback((n: number) => setGuidelineCount(n), []);
 
   const [lastCheckedAt, setLastCheckedAt] = useState<number | null>(null);
   const [, setLabelTick] = useState(0);
@@ -161,7 +175,7 @@ export default function ProfilerPage() {
       setLoadError("");
     } catch { /* background tick — stay quiet */ }
   }, [search]);
-  useVisibilityPolling((signal) => refreshProfiles(signal), { enabled: !running });
+  useVisibilityPolling((signal) => refreshProfiles(signal), { enabled: !running && view === "profiles" });
 
   // Elapsed timer while analysis runs.
   useEffect(() => {
@@ -265,16 +279,29 @@ export default function ProfilerPage() {
       <PageHeader
         title="Smart Profiler"
         subtitle="Upload a candidate's documents — the AI builds an editable profile, a profile brief, IELTS calibration and ready-to-send questions."
-        action={
-          <div className="flex items-center gap-2">
-            <SecondaryButton onClick={() => setCacheOpen(true)}>
-              Guidelines Cache{cacheItems.length ? ` (${cacheItems.length})` : ""}
-            </SecondaryButton>
-            <PrimaryButton onClick={() => setUploadOpen(v => !v)}>+ Upload &amp; Analyze Documents</PrimaryButton>
-          </div>
-        }
+        action={view === "profiles"
+          ? <PrimaryButton onClick={() => setUploadOpen(v => !v)}>+ Upload &amp; Analyze Documents</PrimaryButton>
+          : undefined}
       />
 
+      <div className="flex gap-1 border-b border-dvivid-border mb-5" role="tablist" aria-label="Smart Profiler sections">
+        {([["profiles", "Candidate Profiles"], ["guidelines", `University Guidelines${guidelineCount != null ? ` (${guidelineCount})` : ""}`]] as [View, string][]).map(([v, label]) => (
+          <button key={v} type="button" role="tab" aria-selected={view === v} onClick={() => switchView(v)}
+            className={`px-4 py-2.5 text-sm font-medium border-b-2 -mb-px transition-colors ${view === v ? "border-dvivid-primary text-dvivid-primary" : "border-transparent text-dvivid-text-secondary hover:text-dvivid-text-primary"}`}>
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {view === "guidelines" && urlReady && (
+        <UniversityGuidelinesTab
+          initialUniversityId={urlUniversityId}
+          onSelectUniversity={onSelectUniversity}
+          onCountChange={onGuidelineCount}
+        />
+      )}
+
+      {view === "profiles" && (<>
       {uploadOpen && (
         <div className="bg-white border border-dvivid-border rounded-card shadow-card p-4 sm:p-6 mb-5">
           <div
@@ -444,77 +471,7 @@ export default function ProfilerPage() {
         )}
       </div>
 
-      {cacheOpen && (
-        <div className="fixed inset-0 z-50 flex items-start justify-center bg-slate-900/40 p-4 pt-20" role="dialog" aria-modal="true" aria-label="Guidelines cache">
-          <div className="w-full max-w-3xl rounded-card bg-white shadow-xl border border-dvivid-border max-h-[75vh] flex flex-col">
-            <div className="flex items-center justify-between gap-3 px-5 py-3 border-b border-dvivid-border">
-              <h2 className="text-sm font-semibold text-dvivid-text-primary">Guidelines Cache ({cacheItems.length})</h2>
-              <input
-                value={cacheQ}
-                onChange={(e) => setCacheQ(e.target.value)}
-                placeholder="Search cached universities…"
-                className="w-64 px-3 py-1.5 border border-dvivid-border rounded-input text-sm focus:outline-none focus:shadow-focus"
-              />
-              <button type="button" aria-label="Close" onClick={() => setCacheOpen(false)}
-                className="text-dvivid-text-muted hover:text-dvivid-text-primary text-lg leading-none">×</button>
-            </div>
-            <div className="overflow-y-auto">
-              {!cacheItems.length ? (
-                <p className="px-5 py-8 text-sm text-dvivid-text-muted text-center">No universities cached yet — they're saved automatically the first time a SOP resolves them.</p>
-              ) : (
-                <table className="w-full text-sm">
-                  <thead className="sticky top-0 bg-dvivid-surface-alt text-left text-xs text-dvivid-text-muted">
-                    <tr>
-                      <th className="px-4 py-2 font-medium">Name</th>
-                      <th className="px-4 py-2 font-medium">Domain</th>
-                      <th className="px-4 py-2 font-medium">Status</th>
-                      <th className="px-4 py-2 font-medium">Official Links</th>
-                      <th className="px-4 py-2 font-medium">Saved</th>
-                      {isAdmin && <th className="px-4 py-2 font-medium"></th>}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {cacheItems.map((u) => (
-                      <tr key={u.id} className="border-t border-dvivid-border-light">
-                        <td className="px-4 py-2.5 font-medium text-dvivid-text-primary">{u.canonicalName}</td>
-                        <td className="px-4 py-2.5 text-xs text-dvivid-text-secondary">{u.officialDomain ?? "—"}</td>
-                        <td className="px-4 py-2.5">
-                          <span className={`inline-flex px-2 py-0.5 rounded-full text-[11px] font-medium ${u.lookupStatus === "FOUND" ? "bg-dvivid-success-light text-dvivid-success" : u.lookupStatus === "PENDING" ? "bg-dvivid-warning-light text-dvivid-warning" : "bg-dvivid-surface-alt text-dvivid-text-secondary"}`}>
-                            {u.lookupStatus === "FOUND" ? "Official" : u.lookupStatus === "PENDING" ? "Pending" : "Universal Fallback"}
-                          </span>
-                        </td>
-                        <td className="px-4 py-2.5 text-xs">
-                          {(u.sourceUrls ?? []).slice(0, 2).map((s: any, i: number) => (
-                            <a key={i} href={s.url} target="_blank" rel="noopener noreferrer" className="block truncate max-w-[180px] text-dvivid-primary hover:underline">{s.title}</a>
-                          ))}
-                          {!(u.sourceUrls ?? []).length && <span className="text-dvivid-text-muted">—</span>}
-                        </td>
-                        <td className="px-4 py-2.5 text-xs text-dvivid-text-muted">{new Date(u.updatedAt).toLocaleDateString()}</td>
-                        {isAdmin && (
-                          <td className="px-4 py-2.5 text-right">
-                            <SecondaryButton
-                              disabled={cacheBusy === u.id}
-                              onClick={async () => {
-                                setCacheBusy(u.id);
-                                try {
-                                  const res = await fetch(`/api/profiler/university-guidelines/${u.id}/refresh`, { method: "POST" });
-                                  if (res.ok) await loadCache(cacheQ);
-                                } finally { setCacheBusy(""); }
-                              }}
-                            >
-                              {cacheBusy === u.id ? "Re-searching…" : "Re-search"}
-                            </SecondaryButton>
-                          </td>
-                        )}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
+      </>)}
     </PageContainer>
   );
 }

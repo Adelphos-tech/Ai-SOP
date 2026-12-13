@@ -178,6 +178,62 @@ function rowToRecord(r: any): GuidelineRecord {
   };
 }
 
+// ---------- client DTO (never exposes domain_key / creator ids) ----------
+
+export interface GuidelineDto {
+  id: string;
+  canonicalName: string;
+  country: string | null;
+  officialDomain: string | null;
+  lookupStatus: LookupStatus;
+  guidelines: UniversityGuidelines;
+  sourceUrls: SourceUrl[];
+  updatedAt: string;
+}
+
+const strList = (v: any): string[] =>
+  Array.isArray(v) ? v.filter((x) => typeof x === "string" && x.trim()).map((x) => x.trim()) : [];
+const numOrNull = (v: any): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
+const noteOrNull = (v: any): string | null => (typeof v === "string" && v.trim() ? v.trim() : null);
+
+export function normalizeGuidelines(g: any): UniversityGuidelines {
+  const d = g?.degreeNotes ?? {};
+  return {
+    wordLimitMin: numOrNull(g?.wordLimitMin),
+    wordLimitMax: numOrNull(g?.wordLimitMax),
+    pageLimit: numOrNull(g?.pageLimit),
+    formattingRules: strList(g?.formattingRules),
+    requiredTopics: strList(g?.requiredTopics),
+    explicitDonts: strList(g?.explicitDonts),
+    degreeNotes: {
+      undergraduate: noteOrNull(d.undergraduate),
+      graduate: noteOrNull(d.graduate),
+      mba: noteOrNull(d.mba),
+      phd: noteOrNull(d.phd),
+    },
+    summary: typeof g?.summary === "string" ? g.summary : "",
+  };
+}
+
+/** True when the guidelines contain at least one concrete, usable rule. */
+export function hasConcreteRules(g: UniversityGuidelines): boolean {
+  return !!(g.wordLimitMin || g.wordLimitMax || g.pageLimit
+    || g.requiredTopics.length || g.formattingRules.length || g.explicitDonts.length);
+}
+
+export function guidelineDto(r: GuidelineRecord): GuidelineDto {
+  return {
+    id: r.id,
+    canonicalName: r.canonicalName,
+    country: r.country,
+    officialDomain: r.officialDomain,
+    lookupStatus: r.lookupStatus,
+    guidelines: normalizeGuidelines(r.guidelines),
+    sourceUrls: r.sourceUrls ?? [],
+    updatedAt: r.updatedAt,
+  };
+}
+
 // ---------- store ----------
 
 export async function findGuidelineByDomainKey(domainKey: string): Promise<GuidelineRecord | null> {
@@ -217,7 +273,7 @@ export async function listGuidelines(q?: string): Promise<GuidelineRecord[]> {
   const [rows] = await pool.execute(
     `SELECT * FROM profiler_university_guidelines
       WHERE (? = '%%' OR canonical_name LIKE ? OR official_domain LIKE ?)
-      ORDER BY updated_at DESC LIMIT 200`,
+      ORDER BY updated_at DESC LIMIT 500`,
     [like, like, like],
   );
   return (rows as any[]).map(rowToRecord);
