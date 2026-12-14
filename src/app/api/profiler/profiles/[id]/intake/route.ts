@@ -7,6 +7,7 @@ import { randomBytes } from "crypto";
 import { AuthError, authErrorResponse } from "@/lib/auth/consultant-session";
 import { jsonNoStore, requireUser } from "@/lib/auth/rbac";
 import { getProfilerProfile, updateProfilerIntake } from "@/lib/profiler/profiler-store";
+import { intakeShareUrl, isIntakeLinkActive, issueIntakeLink } from "@/lib/profiler/intake-link";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -14,20 +15,7 @@ export const dynamic = "force-dynamic";
 type Params = { params: Promise<{ id: string }> };
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-
-/**
- * Public origin for shareable links. `request.url` behind nginx carries the
- * upstream scheme (http) — the real scheme lives in x-forwarded-proto and the
- * public host in Host. Never produce a localhost/127.0.0.1 link.
- */
-function publicOrigin(request: NextRequest): string {
-  const proto = (request.headers.get("x-forwarded-proto") ?? "https").split(",")[0].trim();
-  const host = (request.headers.get("x-forwarded-host") ?? request.headers.get("host") ?? new URL(request.url).host).split(",")[0].trim();
-  return `${proto}://${host}`;
-}
-
-const shareUrl = (request: NextRequest, token: string) =>
-  `${publicOrigin(request)}/intake/${token}`;
+const shareUrl = intakeShareUrl;
 
 const linkPayload = (request: NextRequest, rec: any) => ({
   token: rec.intakeToken,
@@ -49,20 +37,14 @@ export async function POST(request: NextRequest, { params }: Params) {
       return jsonNoStore({ error: "Add at least one question before sharing the link.", code: "NO_QUESTIONS" }, { status: 400 });
     }
 
-    const active = rec.status === "AWAITING_STUDENT" && rec.intakeToken
-      && rec.intakeExpiresAt && new Date(rec.intakeExpiresAt).getTime() > Date.now();
-    if (active && body?.regenerate !== true) {
+    if (isIntakeLinkActive(rec) && body?.regenerate !== true) {
       // Previously sent URLs keep working — return the live link as-is.
       return jsonNoStore(linkPayload(request, rec));
     }
 
-    const token = randomBytes(24).toString("base64url");
-    const expiresAt = new Date(Date.now() + 14 * DAY_MS);
-    const ok = await updateProfilerIntake(rec.id, {
-      intakeToken: token, intakeExpiresAt: expiresAt, status: "AWAITING_STUDENT",
-    });
-    if (!ok) return jsonNoStore({ error: "Could not create the link.", code: "UPDATE_FAILED" }, { status: 500 });
-    return jsonNoStore(linkPayload(request, { ...rec, intakeToken: token, intakeExpiresAt: expiresAt.toISOString(), status: "AWAITING_STUDENT" }), { status: 201 });
+    const issued = await issueIntakeLink(rec);
+    if (!issued) return jsonNoStore({ error: "Could not create the link.", code: "UPDATE_FAILED" }, { status: 500 });
+    return jsonNoStore(linkPayload(request, issued), { status: 201 });
   } catch (error: any) {
     if (error instanceof AuthError) return authErrorResponse(error);
     console.error("intake link create error:", error);

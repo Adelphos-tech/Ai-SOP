@@ -15,7 +15,7 @@ import { calibrationDisplayBasis, englishTestDisplay, CANONICAL_OVERRIDE_VALUE, 
 import MergeDocumentsPanel from "@/components/profiler/MergeDocumentsPanel";
 import { useVisibilityPolling } from "@/lib/profiler/use-visibility-polling";
 import { UniversityCombobox } from "@/components/profiler/UniversityCombobox";
-import { autopilotStateFor, readAutopilot, GAP_STATUS_LABEL, type AutopilotState } from "@/lib/profiler/autopilot-state";
+import { autopilotStateFor, readAutopilot, GAP_STATUS_LABEL, type AutopilotState, type DeliveryData } from "@/lib/profiler/autopilot-state";
 
 const TIER_LABEL: Record<string, string> = {
   BAND_5_5_6_0: "Modest–Competent (B1–B2)", BAND_6_5: "Competent (B2+)",
@@ -81,55 +81,140 @@ function EditableCard({ title, subtitle, onRemove, children }: {
 
 // ---------- autopilot action banner ----------
 
-function AutopilotBanner({ state, followUpCount, canShare, linkLive, linkCopied, waCopied, generating, busy,
-  onCreateLink, onCopyLink, onCopyWhatsApp, onGenerate, onOpenSop }: {
+interface DeliveryConfig { whatsappConfigured: boolean; whatsappProvider: string | null; emailConfigured: boolean }
+interface SendControls {
+  config: DeliveryConfig | null;
+  delivery: DeliveryData | undefined;
+  phone: string; setPhone: (v: string) => void;
+  emailOn: boolean; setEmailOn: (v: boolean) => void;
+  email: string; setEmail: (v: string) => void;
+  sending: "initial" | "reminder" | null;
+  error: string;
+  onSend: (mode: "initial" | "reminder") => void;
+}
+
+const fmtTime = (iso?: string | null) => iso ? new Date(iso).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : "";
+
+function DeliveryChips({ delivery }: { delivery: DeliveryData | undefined }) {
+  const wa = delivery?.whatsapp;
+  const em = delivery?.email;
+  const waAt = wa?.lastReminderAt && (!wa.sentAt || wa.lastReminderAt > wa.sentAt) ? wa.lastReminderAt : wa?.sentAt;
+  return (
+    <div className="flex flex-wrap items-center gap-1.5">
+      {wa?.status === "sent" && waAt && (
+        <span className="inline-flex px-2 py-0.5 rounded-full bg-dvivid-success-light text-dvivid-success text-[11px] font-medium">
+          {waAt === wa.lastReminderAt ? "Reminder sent on WhatsApp" : "Sent on WhatsApp"} ✓ ({fmtTime(waAt)})
+        </span>
+      )}
+      {wa?.status === "failed" && wa.error && (
+        <span className="inline-flex px-2 py-0.5 rounded-full bg-dvivid-error-light/60 text-dvivid-error text-[11px]" title={wa.error}>WhatsApp not delivered</span>
+      )}
+      {em?.status === "sent" && <span className="inline-flex px-2 py-0.5 rounded-full bg-dvivid-success-light text-dvivid-success text-[11px] font-medium">Email sent ✓</span>}
+      {em?.status === "failed" && em.error && (
+        <span className="inline-flex px-2 py-0.5 rounded-full bg-dvivid-error-light/60 text-dvivid-error text-[11px]" title={em.error}>Email not delivered</span>
+      )}
+    </div>
+  );
+}
+
+function AutopilotBanner({ state, followUpCount, canShare, linkLive, linkCopied, waCopied, generating,
+  onCopyLink, onCopyWhatsApp, onGenerate, onOpenSop, send }: {
   state: AutopilotState; followUpCount: number; canShare: boolean; linkLive: boolean;
-  linkCopied: boolean; waCopied: boolean; generating: boolean; busy: boolean;
-  onCreateLink: () => void; onCopyLink: () => void; onCopyWhatsApp: () => void;
-  onGenerate: () => void; onOpenSop: () => void;
+  linkCopied: boolean; waCopied: boolean; generating: boolean;
+  onCopyLink: () => void; onCopyWhatsApp: () => void;
+  onGenerate: () => void; onOpenSop: () => void; send: SendControls;
 }) {
   if (state === "revoked") return null;
-  const shell = "mb-4 rounded-card border-2 px-4 py-3.5 flex flex-wrap items-center justify-between gap-3";
+  const shell = "mb-4 rounded-card border-2 px-4 py-3.5";
+  const waOn = !!send.config?.whatsappConfigured;
+  const emailOn = !!send.config?.emailConfigured;
+  const sentOnce = send.delivery?.whatsapp?.status === "sent" || send.delivery?.email?.status === "sent";
   if (state === "draft" || state === "waiting_student") {
+    const label = send.sending === "initial" ? "Sending…"
+      : waOn ? (send.emailOn ? "Send on WhatsApp & Email" : "Send on WhatsApp") : "Send Email";
     return (
       <div className={`${shell} border-amber-300 bg-amber-50`} role="status" data-autopilot="waiting_student">
-        <div>
-          <p className="text-sm font-semibold text-amber-900">Step 1: Send Link to Student</p>
-          <p className="text-xs text-amber-800 mt-0.5">
-            {linkLive
-              ? "The student answers a few questions on their phone — AI follows up automatically if anything is too thin."
-              : canShare ? "Create the student's questionnaire link, then send it on WhatsApp." : "Add at least one question in Questions & Answers first."}
-          </p>
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <p className="text-sm font-semibold text-amber-900">Step 1: Send to Student</p>
+            <p className="text-xs text-amber-800 mt-0.5">
+              {canShare
+                ? "One click sends the questionnaire link — AI follows up automatically if any answer is too thin."
+                : "Add at least one question in Questions & Answers first."}
+            </p>
+          </div>
+          <DeliveryChips delivery={send.delivery} />
         </div>
-        <div className="flex flex-wrap gap-2" data-slot="send-controls">
-          {linkLive ? (
-            <>
-              <PrimaryButton onClick={onCopyLink}>{linkCopied ? "Link Copied ✓" : "Copy Student Link"}</PrimaryButton>
-              <SecondaryButton onClick={onCopyWhatsApp}>{waCopied ? "Message Copied ✓" : "Copy WhatsApp Message"}</SecondaryButton>
-            </>
-          ) : (
-            <PrimaryButton onClick={onCreateLink} disabled={!canShare || busy}>{busy ? "Creating…" : "Create Student Link"}</PrimaryButton>
+        <div className="mt-3 flex flex-wrap items-end gap-2" data-slot="send-controls">
+          {waOn && (
+            <label className="text-[11px] text-amber-900">
+              <span className="block mb-0.5">WhatsApp Number</span>
+              <input value={send.phone} onChange={e => send.setPhone(e.target.value)} inputMode="tel"
+                placeholder="98765 43210 or +1 415 555 0100"
+                className="w-52 px-2 py-1.5 border border-amber-300 rounded text-sm bg-white focus:outline-none focus:shadow-focus" />
+            </label>
+          )}
+          {emailOn && (
+            <label className="flex items-center gap-1.5 text-[11px] text-amber-900 pb-2">
+              <input type="checkbox" checked={send.emailOn || !waOn} disabled={!waOn} onChange={e => send.setEmailOn(e.target.checked)} />
+              Also send Email
+            </label>
+          )}
+          {emailOn && (send.emailOn || !waOn) && (
+            <label className="text-[11px] text-amber-900">
+              <span className="block mb-0.5">Student Email</span>
+              <input value={send.email} onChange={e => send.setEmail(e.target.value)} type="email"
+                placeholder="student@example.com"
+                className="w-56 px-2 py-1.5 border border-amber-300 rounded text-sm bg-white focus:outline-none focus:shadow-focus" />
+            </label>
+          )}
+          {(waOn || emailOn) && (
+            <PrimaryButton onClick={() => send.onSend("initial")} disabled={!canShare || !!send.sending}>{label}</PrimaryButton>
+          )}
+          {waOn && sentOnce && linkLive && (
+            <SecondaryButton onClick={() => send.onSend("reminder")} disabled={!!send.sending}>
+              {send.sending === "reminder" ? "Sending…" : "Send Reminder"}
+            </SecondaryButton>
+          )}
+          <SecondaryButton onClick={onCopyLink} disabled={!canShare}>{linkCopied ? "Link Copied ✓" : "Copy Link"}</SecondaryButton>
+          {!waOn && (
+            <SecondaryButton onClick={onCopyWhatsApp} disabled={!canShare}>{waCopied ? "Message Copied ✓" : "Copy WhatsApp Message"}</SecondaryButton>
           )}
         </div>
+        {!waOn && send.config && (
+          <p className="mt-2 text-[11px] text-amber-800">WhatsApp API not connected yet — connect Meta/Twilio env vars for 1-click send. Copy the link or message for now.</p>
+        )}
+        {send.error && <p className="mt-2 text-xs text-dvivid-error" role="alert">{send.error}</p>}
       </div>
     );
   }
   if (state === "awaiting_followup") {
     return (
       <div className={`${shell} border-orange-300 bg-orange-50`} role="status" data-autopilot="awaiting_followup">
-        <div>
-          <p className="text-sm font-semibold text-orange-900">Student Finished Step 1 · Answering AI Follow-Ups</p>
-          <p className="text-xs text-orange-800 mt-0.5">
-            AI asked {followUpCount} quick follow-up question{followUpCount === 1 ? "" : "s"} for stronger details. No action needed from you.
-          </p>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <p className="text-sm font-semibold text-orange-900">Student Finished Step 1 · Answering AI Follow-Ups</p>
+            <p className="text-xs text-orange-800 mt-0.5">
+              AI asked {followUpCount} quick follow-up question{followUpCount === 1 ? "" : "s"} for stronger details. No action needed from you.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <DeliveryChips delivery={send.delivery} />
+            {waOn && (
+              <PrimaryButton onClick={() => send.onSend("reminder")} disabled={!!send.sending}>
+                {send.sending === "reminder" ? "Sending…" : "Send Follow-Up Reminder on WhatsApp"}
+              </PrimaryButton>
+            )}
+            <SecondaryButton onClick={onCopyLink}>{linkCopied ? "Link Copied ✓" : "Copy Link"}</SecondaryButton>
+          </div>
         </div>
-        <SecondaryButton onClick={onCopyLink}>{linkCopied ? "Link Copied ✓" : "Copy Student Link"}</SecondaryButton>
+        {send.error && <p className="mt-2 text-xs text-dvivid-error" role="alert">{send.error}</p>}
       </div>
     );
   }
   if (state === "ready_for_sop") {
     return (
-      <div className={`${shell} border-dvivid-success/60 bg-dvivid-success-light/50`} role="status" data-autopilot="ready_for_sop">
+      <div className={`${shell} border-dvivid-success/60 bg-dvivid-success-light/50 flex flex-wrap items-center justify-between gap-3`} role="status" data-autopilot="ready_for_sop">
         <div>
           <p className="text-sm font-semibold text-dvivid-success">Ready for SOP — All Student Details Collected</p>
           <p className="text-xs text-dvivid-text-secondary mt-0.5">Every answer and follow-up is saved. Generate the calibrated draft in one click.</p>
@@ -139,7 +224,7 @@ function AutopilotBanner({ state, followUpCount, canShare, linkLive, linkCopied,
     );
   }
   return (
-    <div className={`${shell} border-dvivid-primary/40 bg-dvivid-primary-light/30`} role="status" data-autopilot="sop_ready">
+    <div className={`${shell} border-dvivid-primary/40 bg-dvivid-primary-light/30 flex flex-wrap items-center justify-between gap-3`} role="status" data-autopilot="sop_ready">
       <p className="text-sm font-semibold text-dvivid-primary">SOP Ready — review, edit or export the draft</p>
       <SecondaryButton onClick={onOpenSop}>Open Calibrated SOP</SecondaryButton>
     </div>
@@ -212,6 +297,12 @@ export default function ProfilerDetailPage() {
   const [shareOpen, setShareOpen] = useState(false);
   const [shareBusy, setShareBusy] = useState(false);
   const [linkCopied, setLinkCopied] = useState(false);
+  const [deliveryConfig, setDeliveryConfig] = useState<DeliveryConfig | null>(null);
+  const [sendPhone, setSendPhone] = useState("");
+  const [sendEmailOn, setSendEmailOn] = useState(false);
+  const [sendEmailAddr, setSendEmailAddr] = useState("");
+  const [sending, setSending] = useState<"initial" | "reminder" | null>(null);
+  const [sendError, setSendError] = useState("");
   const [shareError, setShareError] = useState("");
 
   // ---- Phase 2: calibrated SOP ----
@@ -255,6 +346,9 @@ export default function ProfilerDetailPage() {
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || "Failed to load profile.");
       setRec(data.profile); setDirty(false);
+      if (data.deliveryConfig) setDeliveryConfig(data.deliveryConfig);
+      setSendPhone(p => p || data.profile?.profile?.autopilot?.delivery?.whatsapp?.to || data.profile?.profile?.phone || "");
+      setSendEmailAddr(e => e || data.profile?.profile?.autopilot?.delivery?.email?.to || data.profile?.profile?.email || "");
     } catch (e: any) { setLoadError(e?.message ?? "Failed to load profile."); }
     finally { setLoading(false); }
   }, [id]);
@@ -393,15 +487,61 @@ export default function ProfilerDetailPage() {
   const lifecycle = (action: "REOPEN" | "REVOKE" | "REGENERATE") => callIntake("PATCH", { action });
 
   const shareUrl = rec?.intakeToken ? `${window.location.origin}/intake/${rec.intakeToken}` : null;
-  const whatsappMessage = shareUrl
-    ? `Hi ${rec.candidateName?.split(" ")[0] ?? ""}! This is your D-Vivid counselor. Please answer these short questions for your Statement of Purpose — it takes about 10 minutes and your answers save automatically: ${shareUrl}`
-    : null;
+  const buildWaMessage = (url: string) =>
+    `Hi ${rec?.candidateName?.split(" ")[0] ?? ""}! This is your D-Vivid counselor. Please answer these short questions for your Statement of Purpose — it takes about 10 minutes and your answers save automatically: ${url}`;
+  const whatsappMessage = shareUrl ? buildWaMessage(shareUrl) : null;
   const whatsappUrl = whatsappMessage ? `https://wa.me/?text=${encodeURIComponent(whatsappMessage)}` : null;
   const [waCopied, setWaCopied] = useState(false);
-  const copyWhatsApp = async () => {
-    if (!whatsappMessage) return;
-    try { await navigator.clipboard.writeText(whatsappMessage); setWaCopied(true); setTimeout(() => setWaCopied(false), 2000); } catch { /* clipboard denied */ }
+  // Pull only server-owned fields (link, status, autopilot, contact) — unsaved counselor edits stay intact.
+  async function syncServerOwned() {
+    const res = await fetch(`/api/profiler/profiles/${id}`);
+    const data = await res.json().catch(() => ({}));
+    const fresh = data.profile;
+    if (!res.ok || !fresh) return;
+    setRec((r: any) => r ? {
+      ...r, status: fresh.status, intakeToken: fresh.intakeToken, intakeExpiresAt: fresh.intakeExpiresAt,
+      profile: { ...(r.profile ?? {}), autopilot: fresh.profile?.autopilot, phone: fresh.profile?.phone ?? r.profile?.phone, email: fresh.profile?.email ?? r.profile?.email },
+    } : r);
+  }
+
+  async function sendToStudent(mode: "initial" | "reminder") {
+    setSendError(""); setSending(mode);
+    try {
+      const waOn = !!deliveryConfig?.whatsappConfigured;
+      const emailWanted = !!deliveryConfig?.emailConfigured && (sendEmailOn || !waOn);
+      const res = await fetch(`/api/profiler/profiles/${id}/send-intake`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode, sendWhatsApp: waOn,
+          sendEmail: mode === "initial" ? emailWanted : false,
+          ...(waOn ? { phone: sendPhone } : {}),
+          ...(emailWanted && mode === "initial" ? { email: sendEmailAddr } : {}),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (data.error) setSendError(data.error);
+      if (res.ok || res.status === 502) await syncServerOwned();
+    } catch {
+      setSendError("Could not send — check your connection and try again.");
+    } finally { setSending(null); }
+  }
+
+  const ensureShareUrl = async (): Promise<string | null> => {
+    if (intakeLive && shareUrl) return shareUrl;
+    const data = await generateLink(rec?.status === "AWAITING_STUDENT");
+    return data?.shareUrl ?? null;
   };
+  const copyLinkEnsured = async () => {
+    const url = await ensureShareUrl();
+    if (!url) return;
+    try { await navigator.clipboard.writeText(url); setLinkCopied(true); setTimeout(() => setLinkCopied(false), 2000); } catch { /* clipboard denied */ }
+  };
+  const copyWhatsAppEnsured = async () => {
+    const url = await ensureShareUrl();
+    if (!url) return;
+    try { await navigator.clipboard.writeText(buildWaMessage(url)); setWaCopied(true); setTimeout(() => setWaCopied(false), 2000); } catch { /* clipboard denied */ }
+  };
+
   const autopilot = readAutopilot(rec ?? {});
   const autopilotState = rec ? autopilotStateFor(rec) : "draft";
   const followUps = autopilot.followUpQuestions ?? [];
@@ -617,11 +757,18 @@ export default function ProfilerDetailPage() {
       <AutopilotBanner
         state={autopilotState} followUpCount={followUps.length}
         canShare={questions.length > 0} linkLive={!!intakeLive}
-        linkCopied={linkCopied} waCopied={waCopied} generating={generating} busy={shareBusy}
-        onCreateLink={() => generateLink(rec.status === "AWAITING_STUDENT")}
-        onCopyLink={copyLink} onCopyWhatsApp={copyWhatsApp}
+        linkCopied={linkCopied} waCopied={waCopied} generating={generating}
+        onCopyLink={copyLinkEnsured}
+        onCopyWhatsApp={copyWhatsAppEnsured}
         onGenerate={() => { setTab("sop"); generateSopDraft(); }}
-        onOpenSop={() => setTab("sop")} />
+        onOpenSop={() => setTab("sop")}
+        send={{
+          config: deliveryConfig, delivery: autopilot.delivery,
+          phone: sendPhone, setPhone: setSendPhone,
+          emailOn: sendEmailOn, setEmailOn: setSendEmailOn,
+          email: sendEmailAddr, setEmail: setSendEmailAddr,
+          sending, error: sendError, onSend: sendToStudent,
+        }} />
 
       {submittedBanner === "clean" && (
         <div className="mb-3 flex items-center justify-between gap-3 rounded-input border border-dvivid-success/40 bg-dvivid-success-light/40 px-3 py-2" role="status">

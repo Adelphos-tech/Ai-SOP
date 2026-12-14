@@ -20,7 +20,29 @@ export interface FollowUpQuestion {
 
 export interface GapStatus { title: string; status: GapStatusValue; note: string | null }
 
+export interface WhatsAppDelivery {
+  status: "sent" | "failed" | "not_configured";
+  to: string | null;
+  provider: string | null;
+  messageId: string | null;
+  sentAt: string | null;
+  lastReminderAt: string | null;
+  reminderCount: number;
+  lastAttemptAt?: string | null;
+  error?: string | null;
+}
+export interface EmailDelivery {
+  status: "sent" | "failed" | "not_configured";
+  to: string | null;
+  sentAt: string | null;
+  lastReminderAt?: string | null;
+  error?: string | null;
+}
+export interface DeliveryData { whatsapp?: WhatsAppDelivery; email?: EmailDelivery }
+
 export interface AutopilotData {
+  /** Counselor send-outs of the intake link (Commit 2). */
+  delivery?: DeliveryData;
   autopilotState?: AutopilotState;
   /** 0 = Round 1 only; 1 = a follow-up round was asked. Never exceeds 1. */
   followUpRound?: 0 | 1;

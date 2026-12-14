@@ -9,6 +9,7 @@ import {
 } from "@/lib/profiler/profiler-store";
 import { computeEnglishCalibration, evaluateSopCalibration, recalibrateIfAuto, MANUAL_OVERRIDE_VALUES } from "@/lib/profiler/ielts-calibration";
 import { normalizeOfficialDomain } from "@/lib/profiler/university-guidelines";
+import { getDeliveryConfigStatus } from "@/lib/profiler/student-delivery";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -31,7 +32,7 @@ export async function GET(request: NextRequest, { params }: Params) {
         await updateProfilerProfile(id, { englishCalibration: fresh });
       }
     }
-    return jsonNoStore({ profile });
+    return jsonNoStore({ profile, deliveryConfig: getDeliveryConfigStatus() });
   } catch (error: any) {
     if (error instanceof AuthError) return authErrorResponse(error);
     console.error("profiler get error:", error);

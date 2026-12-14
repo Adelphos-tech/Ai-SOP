@@ -146,6 +146,9 @@ async function runMerge(input: MergeInput): Promise<MergeOutcome> {
   const appendedNew = newFileResults.map((f) => ({ ...f, addedAt: nowIso }));
   const mergedProfile = {
     ...s.candidateProfile,
+    // Contact details the new documents don't show stay as saved (counselor may have edited them).
+    phone: s.candidateProfile?.phone || existing.profile?.phone || null,
+    email: s.candidateProfile?.email || existing.profile?.email || null,
     conflicts: s.conflicts ?? [],
     fileResults: [
       ...(Array.isArray(existing.profile?.fileResults) ? existing.profile.fileResults : []),
