@@ -21,8 +21,11 @@ export interface FollowUpQuestion {
 export interface GapStatus { title: string; status: GapStatusValue; note: string | null }
 
 export interface WhatsAppDelivery {
-  status: "sent" | "failed" | "not_configured";
+  /** opened_whatsapp = wa.me link opened on the counselor's device (no API). */
+  status: "sent" | "failed" | "not_configured" | "opened_whatsapp";
   to: string | null;
+  /** Counselor's own WhatsApp number (wa.me mode). */
+  from?: string | null;
   provider: string | null;
   messageId: string | null;
   sentAt: string | null;

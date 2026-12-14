@@ -2,6 +2,8 @@
 // POST /api/profiler/profiles/[id]/send-intake
 // 1-click send of the student questionnaire link on WhatsApp
 // (and optionally email). Creates the link when none is live.
+// deliveryMode "whatsapp_web" (no API needed): returns a wa.me URL
+// with the counselor's rendered template for the browser to open.
 // Delivery metadata lives in profile_json.autopilot.delivery.
 // ============================================================
 import { NextRequest } from "next/server";
@@ -11,6 +13,10 @@ import { emitEvent } from "@/lib/observability/events";
 import { getProfilerProfile, updateProfilerProfile } from "@/lib/profiler/profiler-store";
 import { intakeShareUrl, isIntakeLinkActive, issueIntakeLink } from "@/lib/profiler/intake-link";
 import { readAutopilot, type DeliveryData } from "@/lib/profiler/intake-followup";
+import { getCounselorSettings } from "@/lib/settings/counselor-settings";
+import {
+  DEFAULT_WHATSAPP_REMINDER_TEMPLATE, DEFAULT_WHATSAPP_TEMPLATE, buildWaMeUrl, renderWhatsAppTemplate,
+} from "@/lib/settings/whatsapp-template";
 import {
   DeliveryInputError, getDeliveryConfigStatus, normalizeStudentEmail, normalizeWhatsAppPhone,
   sendEmailIntakeLink, sendWhatsAppIntakeLink, type DeliveryPurpose,
@@ -27,11 +33,12 @@ const inFlight = new Set<string>();
 export async function POST(request: NextRequest, { params }: Params) {
   let lockKey: string | null = null;
   try {
-    await requireUser(request);
+    const me = await requireUser(request);
     const { id } = await params;
     const body = (await request.json().catch(() => ({}))) ?? {};
     const purpose: DeliveryPurpose = body.mode === "reminder" ? "reminder" : "initial";
     const wantWhatsApp = body.sendWhatsApp !== false;
+    const webMode = wantWhatsApp && body.deliveryMode === "whatsapp_web";
     const wantEmail = body.sendEmail === true;
     if (!wantWhatsApp && !wantEmail) {
       return jsonNoStore({ error: "Choose WhatsApp or email to send the link.", code: "NO_CHANNEL" }, { status: 400 });
@@ -60,7 +67,8 @@ export async function POST(request: NextRequest, { params }: Params) {
     }
 
     const config = getDeliveryConfigStatus();
-    if ((!wantWhatsApp || !config.whatsappConfigured) && (!wantEmail || !config.emailConfigured)) {
+    const whatsappReady = webMode || config.whatsappConfigured;
+    if ((!wantWhatsApp || !whatsappReady) && (!wantEmail || !config.emailConfigured)) {
       return jsonNoStore({
         error: wantWhatsApp
           ? "WhatsApp API not connected yet — copy the link and send it yourself for now."
@@ -76,7 +84,8 @@ export async function POST(request: NextRequest, { params }: Params) {
       wa?.sentAt ? Date.parse(wa.sentAt) : 0,
       wa?.lastReminderAt ? Date.parse(wa.lastReminderAt) : 0,
     );
-    if (wantWhatsApp && config.whatsappConfigured && Date.now() - lastWa < WHATSAPP_COOLDOWN_MS) {
+    // (wa.me opens the counselor's own WhatsApp — they press send, so no API spam risk.)
+    if (wantWhatsApp && !webMode && config.whatsappConfigured && Date.now() - lastWa < WHATSAPP_COOLDOWN_MS) {
       return jsonNoStore({ error: "Already sent a moment ago — please wait 1 minute before resending.", code: "COOLDOWN" }, { status: 429 });
     }
     lockKey = rec.id;
@@ -103,7 +112,23 @@ export async function POST(request: NextRequest, { params }: Params) {
     // ---- send (each channel independent — one failing never blocks the other) ----
     const delivery: DeliveryData = { ...(ap.delivery ?? {}) };
     const results: Record<string, { ok: boolean; error: string | null }> = {};
-    if (wantWhatsApp) {
+    let whatsappUrl: string | null = null;
+    let whatsappMessage: string | null = null;
+    if (webMode) {
+      const settings = await getCounselorSettings(me.id);
+      const template = purpose === "reminder" ? DEFAULT_WHATSAPP_REMINDER_TEMPLATE : (settings.whatsappTemplate || DEFAULT_WHATSAPP_TEMPLATE);
+      whatsappMessage = renderWhatsAppTemplate(template, { student_name: first, link: intakeUrl, counselor_phone: settings.whatsappPhone });
+      whatsappUrl = buildWaMeUrl(phone!, whatsappMessage);
+      const prev = wa ?? { sentAt: null, lastReminderAt: null, reminderCount: 0 } as any;
+      delivery.whatsapp = {
+        status: "opened_whatsapp", to: phone, from: settings.whatsappPhone, provider: "whatsapp_web", messageId: null,
+        sentAt: purpose === "initial" || !prev.sentAt ? nowIso : prev.sentAt,
+        lastReminderAt: purpose === "reminder" ? nowIso : prev.lastReminderAt ?? null,
+        reminderCount: (prev.reminderCount ?? 0) + (purpose === "reminder" ? 1 : 0),
+        lastAttemptAt: nowIso, error: null,
+      };
+      results.whatsapp = { ok: true, error: null };
+    } else if (wantWhatsApp) {
       if (!config.whatsappConfigured) {
         delivery.whatsapp = { ...(wa ?? { sentAt: null, lastReminderAt: null, reminderCount: 0, messageId: null }), status: "not_configured", to: phone, provider: null, lastAttemptAt: nowIso, error: "WhatsApp API is not connected." } as any;
         results.whatsapp = { ok: false, error: "WhatsApp API is not connected." };
@@ -155,13 +180,14 @@ export async function POST(request: NextRequest, { params }: Params) {
 
     const anyOk = Object.values(results).some(r => r.ok);
     emitEvent("profiler_intake_sent", {
-      profileId: rec.id, purpose, provider: delivery.whatsapp?.provider ?? null,
+      profileId: rec.id, purpose, provider: delivery.whatsapp?.provider ?? null, mode: webMode ? "whatsapp_web" : "api",
       whatsapp: results.whatsapp ? (results.whatsapp.ok ? "sent" : "failed") : "skipped",
       email: results.email ? (results.email.ok ? "sent" : "failed") : "skipped",
     });
     const failures = Object.entries(results).filter(([, r]) => !r.ok).map(([ch, r]) => `${ch === "whatsapp" ? "WhatsApp" : "Email"}: ${r.error}`);
     return jsonNoStore({
       ok: anyOk, partial: anyOk && failures.length > 0, intakeUrl, delivery, results,
+      ...(whatsappUrl ? { whatsappUrl, whatsappMessage } : {}),
       ...(failures.length ? { error: anyOk ? `Sent, but ${failures.join(" · ")}` : `Couldn't send — ${failures.join(" · ")}` } : {}),
     }, { status: anyOk ? 200 : 502 });
   } catch (error: any) {

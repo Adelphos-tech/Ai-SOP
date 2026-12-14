@@ -10,6 +10,7 @@ import { NextRequest } from "next/server";
 import { POST as sendIntake } from "../src/app/api/profiler/profiles/[id]/send-intake/route";
 import { GET as getProfile, PATCH as patchProfile } from "../src/app/api/profiler/profiles/[id]/route";
 import { POST as mergeDocuments } from "../src/app/api/profiler/profiles/[id]/merge-documents/route";
+import { PUT as putWhatsAppSettings } from "../src/app/api/settings/whatsapp/route";
 import { createProfilerProfile, getProfilerProfile, updateProfilerIntake, updateProfilerProfile } from "../src/lib/profiler/profiler-store";
 import { computeEnglishCalibration } from "../src/lib/profiler/ielts-calibration";
 import { getOpenAIClient } from "../src/lib/ai/openai-client";
@@ -315,6 +316,71 @@ async function main() {
     const afterMerge = (await getProfilerProfile(p.id))!;
     assert.equal(afterMerge.profile.phone, "98765 43210", "merge keeps saved phone when new docs have none");
     assert.equal(afterMerge.profile.email, "priya@example.com");
+  });
+
+  // ================= wa.me (whatsapp_web) mode — no API needed =================
+  const webSend = (id: string, body: any) => sendIntake(req(`/api/profiler/profiles/${id}/send-intake`, authed(jsonBody({ deliveryMode: "whatsapp_web", ...body }))), idp(id));
+
+  await check("whatsapp_web: works with NO API configured — auto-creates link, saves typed phone, exact wa.me URL, logs delivery, zero provider calls", async () => {
+    resetEnv();
+    fetchCalls = [];
+    const tpl = "Hi {{student_name}}, your SOP questions: {{link}} (me: {{counselor_phone}})";
+    const saved = await putWhatsAppSettings(req("/api/settings/whatsapp", authed(jsonBody({ whatsappPhone: "91234 56789", whatsappTemplate: tpl }, "PUT"))));
+    assert.equal(saved.status, 200);
+    const p = await newProfile({ phone: null });
+    assert.equal(p.intakeToken, null);
+    const res = await webSend(p.id, { phone: "+1 (415) 555-0100" });
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    const rec = (await getProfilerProfile(p.id))!;
+    assert.equal(rec.status, "AWAITING_STUDENT", "link auto-created");
+    const intakeUrl = `https://sop.adelphostech.com/intake/${rec.intakeToken}`;
+    assert.equal(data.intakeUrl, intakeUrl);
+    const expectedMsg = `Hi Priya, your SOP questions: ${intakeUrl} (me: +919123456789)`;
+    assert.equal(data.whatsappMessage, expectedMsg);
+    assert.equal(data.whatsappUrl, `https://wa.me/14155550100?text=${encodeURIComponent(expectedMsg)}`);
+    assert.equal(rec.profile.phone, "+14155550100", "typed phone persisted");
+    const wa = readAutopilot(rec).delivery!.whatsapp!;
+    assert.equal(wa.status, "opened_whatsapp");
+    assert.equal(wa.to, "+14155550100");
+    assert.equal(wa.from, "+919123456789");
+    assert.equal(wa.provider, "whatsapp_web");
+    assert.ok(wa.sentAt);
+    assert.equal(wa.reminderCount, 0);
+    assert.equal(fetchCalls.length, 0, "no Meta/Twilio/Resend call");
+
+    // reminder: reminder template, count++, no 60s cooldown in wa.me mode, same link
+    const rem = await webSend(p.id, { mode: "reminder", phone: "+14155550100" });
+    assert.equal(rem.status, 200);
+    const rd = await rem.json();
+    assert.match(decodeURIComponent(rd.whatsappUrl.split("?text=")[1]), /gentle reminder/);
+    assert.ok(rd.whatsappUrl.includes(encodeURIComponent(intakeUrl)));
+    const wa2 = readAutopilot((await getProfilerProfile(p.id))!).delivery!.whatsapp!;
+    assert.equal(wa2.reminderCount, 1);
+    assert.ok(wa2.lastReminderAt);
+  });
+
+  await check("whatsapp_web: missing or invalid student phone → 400 plain English, nothing created", async () => {
+    resetEnv();
+    const p = await newProfile({ phone: null });
+    const none = await webSend(p.id, {});
+    assert.equal(none.status, 400);
+    assert.match((await none.json()).error, /Add the student's WhatsApp number/);
+    const bad = await webSend(p.id, { phone: "12345" });
+    assert.equal(bad.status, 400);
+    assert.match((await bad.json()).error, /isn't a valid mobile number/);
+    assert.equal((await getProfilerProfile(p.id))!.intakeToken, null, "no link created on a rejected send");
+  });
+
+  await check("whatsapp_web: falls back to default template and drops the counselor line when no number is saved", async () => {
+    resetEnv();
+    await putWhatsAppSettings(req("/api/settings/whatsapp", authed(jsonBody({ whatsappPhone: "", whatsappTemplate: "" }, "PUT"))));
+    const p = await newProfile();
+    const d = await (await webSend(p.id, {})).json();
+    assert.match(d.whatsappMessage, /^Hi Priya! This is your D-Vivid counselor/);
+    assert.ok(!/Message me on WhatsApp/.test(d.whatsappMessage));
+    assert.ok(d.whatsappUrl.startsWith("https://wa.me/919876543210?text="), "extracted profile phone used");
+    assert.equal(readAutopilot((await getProfilerProfile(p.id))!).delivery!.whatsapp!.from, null);
   });
 
   globalThis.fetch = realFetch;

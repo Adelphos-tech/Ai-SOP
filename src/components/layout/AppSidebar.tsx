@@ -39,6 +39,12 @@ const ICONS = {
       <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.8} d="M9.5 3.5l1.7 4.3 4.3 1.7-4.3 1.7-1.7 4.3-1.7-4.3-4.3-1.7 4.3-1.7 1.7-4.3zM17.5 14l.9 2.1 2.1.9-2.1.9-.9 2.1-.9-2.1-2.1-.9 2.1-.9.9-2.1z" />
     </svg>
   ),
+  settings: (
+    <svg className="w-[18px] h-[18px]" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.8} d="M10.3 4.3c.4-1.7 3-1.7 3.4 0a1.7 1.7 0 002.6 1.1c1.5-.9 3.3.8 2.4 2.4a1.7 1.7 0 001 2.5c1.8.4 1.8 3 0 3.4a1.7 1.7 0 00-1 2.6c.9 1.5-.9 3.3-2.4 2.4a1.7 1.7 0 00-2.6 1c-.4 1.8-3 1.8-3.4 0a1.7 1.7 0 00-2.5-1c-1.6.9-3.3-.9-2.4-2.4a1.7 1.7 0 00-1.1-2.6c-1.7-.4-1.7-3 0-3.4a1.7 1.7 0 001.1-2.5c-.9-1.6.8-3.3 2.4-2.4a1.7 1.7 0 002.5-1.1z" />
+      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.8} d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
+    </svg>
+  ),
   users: (
     <svg className="w-[18px] h-[18px]" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
       <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.8} d="M15 19.25a3.5 3.5 0 00-6 0M12 11.75a3 3 0 100-6 3 3 0 000 6zM19.5 19.25a4.98 4.98 0 00-2.5-4.33M16 3.88a3 3 0 010 5.73M4.5 19.25a4.98 4.98 0 012.5-4.33M8 3.88a3 3 0 000 5.73" />
@@ -60,6 +66,8 @@ const NAV_ITEMS: NavItem[] = [
 ];
 
 const ADMIN_NAV_ITEM: NavItem = { href: "/users", label: "Users", icon: ICONS.users };
+// Personal settings — every signed-in counselor and admin.
+const SETTINGS_NAV_ITEM: NavItem = { href: "/settings", label: "Settings", icon: ICONS.settings };
 
 function NavList({ onNavigate }: { onNavigate?: () => void }) {
   const pathname = usePathname();
@@ -67,7 +75,7 @@ function NavList({ onNavigate }: { onNavigate?: () => void }) {
   const consultant = useCurrentConsultant();
 
   // "Users" is admin-only — every admin API still enforces requireAdmin().
-  const items = consultant?.role === "ADMIN" ? [...NAV_ITEMS, ADMIN_NAV_ITEM] : NAV_ITEMS;
+  const items = consultant?.role === "ADMIN" ? [...NAV_ITEMS, ADMIN_NAV_ITEM, SETTINGS_NAV_ITEM] : [...NAV_ITEMS, SETTINGS_NAV_ITEM];
 
   const handleClick = (href: string) => (e: React.MouseEvent) => {
     if (!checkGuard(href)) {

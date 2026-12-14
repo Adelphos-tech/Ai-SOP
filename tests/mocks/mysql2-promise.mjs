@@ -178,6 +178,19 @@ async function exec(sql, params = []) {
   // ---- schema DDL is a no-op in the mock (no real schema) ----
   if (/^CREATE TABLE/.test(s)) return [{ affectedRows: 0 }];
 
+  // ---- counselor_settings (WhatsApp number + template) ----
+  if (/^INSERT INTO counselor_settings/.test(s)) {
+    if (!store.counselorSettings) store.counselorSettings = {};
+    const [id, phone, tpl] = params;
+    const prev = store.counselorSettings[id];
+    store.counselorSettings[id] = { consultant_id: id, whatsapp_phone: phone, whatsapp_template: tpl, created_at: prev?.created_at ?? new Date(), updated_at: new Date() };
+    return [{ affectedRows: prev ? 2 : 1 }];
+  }
+  if (/^SELECT \* FROM counselor_settings WHERE consultant_id = \?$/.test(s)) {
+    const row = store.counselorSettings?.[params[0]];
+    return [row ? [row] : []];
+  }
+
   // ---- profiler_profiles (Smart Profiler Phase 1) ----
   if (/^INSERT INTO profiler_profiles/.test(s)) {
     if (!store.profilerProfiles) store.profilerProfiles = {};
