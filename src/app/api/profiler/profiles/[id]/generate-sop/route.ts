@@ -1,4 +1,5 @@
 import { recalibrateIfAuto } from "@/lib/profiler/ielts-calibration";
+import { readAutopilot } from "@/lib/profiler/autopilot-state";
 // ============================================================
 // POST /api/profiler/profiles/[id]/generate-sop — IELTS-calibrated
 // SOP draft grounded in the saved profile + student answers.
@@ -65,6 +66,7 @@ export async function POST(request: NextRequest, { params }: Params) {
       customInstructions: body?.customInstructions ?? null,
       includeStudentAnswers,
       guidelineResolution,
+      unavailableDetails: unavailableDetailsFor(rec),
     });
 
     if (result.refusal) {
@@ -122,3 +124,14 @@ export async function POST(request: NextRequest, { params }: Params) {
 }
 
 
+
+/** Gaps / documents the student confirmed they can't provide — the SOP writes around them. */
+function unavailableDetailsFor(rec: any): string[] {
+  const ap = readAutopilot(rec);
+  const out = new Set<string>();
+  for (const g of ap.gapStatuses ?? []) if (g.status === "unavailable_write_around") out.add(g.title);
+  for (const d of ap.requestedDocuments ?? []) {
+    if (d.status === "unavailable") out.add(`${d.label} (not available${d.note ? ` — ${d.note}` : ""})`);
+  }
+  return [...out].slice(0, 10);
+}

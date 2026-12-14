@@ -7,7 +7,7 @@
 export type AutopilotState = "draft" | "waiting_student" | "awaiting_followup" | "ready_for_sop" | "sop_ready" | "revoked";
 export type GapStatusValue =
   | "resolved_by_answer" | "needs_followup" | "needs_document"
-  | "counselor_check" | "unavailable_write_around";
+  | "counselor_check" | "unavailable_write_around" | "verified_by_upload";
 
 export interface FollowUpQuestion {
   id: string;
@@ -40,7 +40,22 @@ export interface EmailDelivery {
 }
 export interface DeliveryData { whatsapp?: WhatsAppDelivery; email?: EmailDelivery }
 
+export interface RequestedDocumentState {
+  id: string;
+  label: string;
+  reason: string;
+  required: false;
+  targetsGapTitle: string | null;
+  status: "pending" | "processing" | "uploaded" | "unavailable" | "failed";
+  note?: string | null;
+  fileName?: string | null;
+  updatedAt?: string | null;
+  error?: string | null;
+}
+
 export interface AutopilotData {
+  /** Official documents the student is asked to upload on the intake link (Commit 3). */
+  requestedDocuments?: RequestedDocumentState[];
   /** Counselor send-outs of the intake link (Commit 2). */
   delivery?: DeliveryData;
   autopilotState?: AutopilotState;
@@ -85,4 +100,30 @@ export const GAP_STATUS_LABEL: Record<GapStatusValue, { label: string; tone: str
   needs_document: { label: "Missing Document", tone: "bg-dvivid-error-light/60 text-dvivid-error" },
   counselor_check: { label: "Counselor Check", tone: "bg-dvivid-surface-alt text-dvivid-text-secondary" },
   unavailable_write_around: { label: "Not Available — AI Will Write Around It", tone: "bg-dvivid-surface-alt text-dvivid-text-secondary" },
+  verified_by_upload: { label: "Verified by Student Upload", tone: "bg-dvivid-success-light text-dvivid-success" },
 };
+
+/** Statuses set by the student's own actions — an AI re-evaluation never downgrades them. */
+export const STICKY_GAP_STATUSES: GapStatusValue[] = ["verified_by_upload", "unavailable_write_around"];
+
+export function mergeGapStatuses(prev: GapStatus[] | undefined, next: GapStatus[]): GapStatus[] {
+  const sticky = new Map((prev ?? []).filter(g => STICKY_GAP_STATUSES.includes(g.status)).map(g => [g.title.toLowerCase(), g]));
+  // verified_by_upload always wins; "unavailable" yields only to a real answer.
+  const out = next.map(g => {
+    const p = sticky.get(g.title.toLowerCase());
+    if (!p) return g;
+    return p.status === "unavailable_write_around" && g.status === "resolved_by_answer" ? g : p;
+  });
+  for (const [k, g] of sticky) if (!out.some(o => o.title.toLowerCase() === k)) out.push(g);
+  return out;
+}
+
+/** Set one gap's status (adding it when absent) — case-insensitive title match. */
+export function setGapStatus(list: GapStatus[] | undefined, title: string, status: GapStatusValue, note: string | null = null): GapStatus[] {
+  const key = title.trim().toLowerCase();
+  const arr = [...(list ?? [])];
+  const i = arr.findIndex(g => g.title.trim().toLowerCase() === key);
+  if (i >= 0) arr[i] = { ...arr[i], status, note: note ?? arr[i].note };
+  else arr.push({ title: title.trim(), status, note });
+  return arr;
+}

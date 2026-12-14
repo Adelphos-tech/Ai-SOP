@@ -13,7 +13,7 @@ import { getOpenAIClient } from "@/lib/ai/openai-client";
 import { emitEvent } from "@/lib/observability/events";
 import {
   analyzeFiles, synthesizeProfile, profilerModel, profilerExtractModel, fileKind, STAGE_A_BUDGET_MS,
-  type AnalyzeProgressEvent, type FileResult, applySmartRequiredDefaults } from "@/lib/profiler/document-analysis";
+  type AnalyzeProgressEvent, type FileResult, applySmartRequiredDefaults, sanitizeRequestedDocuments } from "@/lib/profiler/document-analysis";
 import { computeEnglishCalibration, type EnglishSubScores } from "@/lib/profiler/ielts-calibration";
 import { normalizeOfficialDomain } from "@/lib/profiler/university-guidelines";
 import { createProfilerProfile, type ProfilerRecord, type SuggestedQuestion } from "@/lib/profiler/profiler-store";
@@ -143,6 +143,7 @@ async function runAnalysis(input: AnalysisInput): Promise<AnalysisOutcome> {
       ...(targetUniversityDomain ? { targetUniversityDomain } : {}),
       conflicts: stageB.synthesis.conflicts,
       fileResults,
+      autopilot: { requestedDocuments: sanitizeRequestedDocuments(stageB.synthesis.requestedDocuments) },
     },
     brief: stageB.synthesis.profileBrief,
     englishCalibration,

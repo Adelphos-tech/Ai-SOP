@@ -118,13 +118,16 @@ function DeliveryChips({ delivery }: { delivery: DeliveryData | undefined }) {
 }
 
 function AutopilotBanner({ state, followUpCount, canShare, linkLive, linkCopied, waCopied, generating,
-  onCopyLink, onCopyWhatsApp, onGenerate, onOpenSop, send }: {
+  onCopyLink, onCopyWhatsApp, onGenerate, onOpenSop, send, docsNote }: {
   state: AutopilotState; followUpCount: number; canShare: boolean; linkLive: boolean;
   linkCopied: boolean; waCopied: boolean; generating: boolean;
   onCopyLink: () => void; onCopyWhatsApp: () => void;
-  onGenerate: () => void; onOpenSop: () => void; send: SendControls;
+  onGenerate: () => void; onOpenSop: () => void; send: SendControls; docsNote?: string | null;
 }) {
   if (state === "revoked") return null;
+  const docsLine = docsNote
+    ? <p className="w-full mt-2 inline-flex text-[11px] font-medium text-dvivid-primary" data-testid="student-docs-note">{docsNote}</p>
+    : null;
   const shell = "mb-4 rounded-card border-2 px-4 py-3.5";
   const waOn = !!send.config?.whatsappConfigured;
   const emailOn = !!send.config?.emailConfigured;
@@ -185,6 +188,7 @@ function AutopilotBanner({ state, followUpCount, canShare, linkLive, linkCopied,
           <p className="mt-2 text-[11px] text-amber-800">WhatsApp API not connected yet — connect Meta/Twilio env vars for 1-click send. Copy the link or message for now.</p>
         )}
         {send.error && <p className="mt-2 text-xs text-dvivid-error" role="alert">{send.error}</p>}
+        {docsLine}
       </div>
     );
   }
@@ -209,6 +213,7 @@ function AutopilotBanner({ state, followUpCount, canShare, linkLive, linkCopied,
           </div>
         </div>
         {send.error && <p className="mt-2 text-xs text-dvivid-error" role="alert">{send.error}</p>}
+        {docsLine}
       </div>
     );
   }
@@ -220,6 +225,7 @@ function AutopilotBanner({ state, followUpCount, canShare, linkLive, linkCopied,
           <p className="text-xs text-dvivid-text-secondary mt-0.5">Every answer and follow-up is saved. Generate the calibrated draft in one click.</p>
         </div>
         <PrimaryButton onClick={onGenerate} disabled={generating}>{generating ? "Generating…" : "Generate Calibrated SOP"}</PrimaryButton>
+        {docsLine}
       </div>
     );
   }
@@ -227,6 +233,7 @@ function AutopilotBanner({ state, followUpCount, canShare, linkLive, linkCopied,
     <div className={`${shell} border-dvivid-primary/40 bg-dvivid-primary-light/30 flex flex-wrap items-center justify-between gap-3`} role="status" data-autopilot="sop_ready">
       <p className="text-sm font-semibold text-dvivid-primary">SOP Ready — review, edit or export the draft</p>
       <SecondaryButton onClick={onOpenSop}>Open Calibrated SOP</SecondaryButton>
+      {docsLine}
     </div>
   );
 }
@@ -373,13 +380,25 @@ export default function ProfilerDetailPage() {
         pendingFresh.current = fresh;
         setSubmittedBanner("dirty");
       }
+    } else if ((fresh.profile?.fileResults?.length ?? 0) > (cur.rec?.profile?.fileResults?.length ?? 0)) {
+      // A student upload was merged in the background — the profile and brief changed.
+      if (!cur.dirty && !cur.sopDirty) {
+        setRec(fresh);
+        setMergeBanner("Student uploaded a document — the profile and brief were updated automatically.");
+      } else {
+        setRec((r: any) => r ? { ...r, status: fresh.status, answers: fresh.answers, profile: { ...(r.profile ?? {}), autopilot: fresh.profile?.autopilot } } : r);
+        setMergeBanner("Student uploaded a document and the profile was updated — reload the page after saving to see the merged details.");
+      }
     } else if (fresh.status === "AWAITING_STUDENT"
       && JSON.stringify(fresh.profile?.autopilot ?? null) !== JSON.stringify(cur.rec?.profile?.autopilot ?? null)) {
       // Student finished Round 1 and AI asked follow-ups — sync only the
       // server-owned autopilot + answers, never the counselor's edits.
       setRec((r: any) => r ? { ...r, answers: fresh.answers, profile: { ...(r.profile ?? {}), autopilot: fresh.profile?.autopilot } } : r);
     }
-  }, { enabled: rec?.status === "AWAITING_STUDENT" });
+  }, {
+    enabled: rec?.status === "AWAITING_STUDENT"
+      || (rec?.profile?.autopilot?.requestedDocuments ?? []).some((d: any) => d?.status === "processing"),
+  });
 
   // Apply ONLY the intake fields from a detected submission — local
   // unsaved edits to profile/questions stay untouched.
@@ -547,6 +566,17 @@ export default function ProfilerDetailPage() {
   const followUps = autopilot.followUpQuestions ?? [];
   const followUpIds = new Set(followUps.map(q => q.id));
   const gapStatusByTitle = new Map((autopilot.gapStatuses ?? []).map(g => [g.title.trim().toLowerCase(), g]));
+  const requestedDocs = autopilot.requestedDocuments ?? [];
+  const docsNote = (() => {
+    const up = requestedDocs.filter(d => d.status === "uploaded").length;
+    const proc = requestedDocs.filter(d => d.status === "processing").length;
+    const na = requestedDocs.filter(d => d.status === "unavailable").map(d => d.label);
+    const parts: string[] = [];
+    if (up) parts.push(`Student uploaded ${up} verification doc${up === 1 ? "" : "s"} — merged automatically`);
+    if (proc) parts.push(`${proc} upload${proc === 1 ? "" : "s"} being checked`);
+    if (na.length) parts.push(`Not available: ${na.join(", ")}`);
+    return parts.length ? parts.join(" · ") : null;
+  })();
   const copyLink = async () => {
     if (!shareUrl) return;
     try { await navigator.clipboard.writeText(shareUrl); setLinkCopied(true); setTimeout(() => setLinkCopied(false), 2000); } catch { /* clipboard denied */ }
@@ -768,7 +798,8 @@ export default function ProfilerDetailPage() {
           emailOn: sendEmailOn, setEmailOn: setSendEmailOn,
           email: sendEmailAddr, setEmail: setSendEmailAddr,
           sending, error: sendError, onSend: sendToStudent,
-        }} />
+        }}
+        docsNote={docsNote} />
 
       {submittedBanner === "clean" && (
         <div className="mb-3 flex items-center justify-between gap-3 rounded-input border border-dvivid-success/40 bg-dvivid-success-light/40 px-3 py-2" role="status">
@@ -911,6 +942,7 @@ export default function ProfilerDetailPage() {
                   <span key={i} title={f.warning ?? f.documentType ?? ""}
                     className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] border ${f.status === "ok" ? "border-dvivid-success/40 bg-dvivid-success-light/40 text-dvivid-success" : f.status === "warning" ? "border-dvivid-warning/40 bg-dvivid-warning-light/40 text-dvivid-warning" : "border-dvivid-error/40 bg-dvivid-error-light/40 text-dvivid-error"}`}>
                     {f.fileName} · {f.documentType ?? f.status}
+                    {f.uploadedBy === "student" && <span className="ml-1 px-1.5 rounded bg-dvivid-primary-light text-dvivid-primary font-medium">Uploaded by Student</span>}
                   </span>
                 ))}
               </div>
@@ -958,6 +990,35 @@ export default function ProfilerDetailPage() {
               ))}
             </div>
           </section>
+
+          {requestedDocs.length > 0 && (
+            <section>
+              <h3 className="text-sm font-semibold text-dvivid-text-primary mb-2">Documents Requested from Student</h3>
+              <div className="space-y-2">
+                {requestedDocs.map(d => {
+                  const tone = d.status === "uploaded" ? "bg-dvivid-success-light text-dvivid-success"
+                    : d.status === "processing" ? "bg-dvivid-primary-light text-dvivid-primary"
+                    : d.status === "unavailable" ? "bg-dvivid-surface-alt text-dvivid-text-secondary"
+                    : d.status === "failed" ? "bg-dvivid-error-light/60 text-dvivid-error"
+                    : "bg-dvivid-warning-light text-dvivid-warning";
+                  const label = d.status === "uploaded" ? "Verified by Student Upload"
+                    : d.status === "processing" ? "Uploaded — merging…"
+                    : d.status === "unavailable" ? "Not Available — AI Will Write Around It"
+                    : d.status === "failed" ? "Upload Couldn't Be Read"
+                    : "Waiting on Student";
+                  return (
+                    <div key={d.id} className="flex items-start justify-between gap-3 bg-white border border-dvivid-border rounded-card p-3">
+                      <div>
+                        <p className="text-sm text-dvivid-text-primary">{d.label}</p>
+                        <p className="text-[11px] text-dvivid-text-muted">{d.reason}{d.note ? ` · Student: “${d.note}”` : ""}{d.fileName && d.status !== "unavailable" ? ` · ${d.fileName}` : ""}</p>
+                      </div>
+                      <span className={`shrink-0 px-2 py-0.5 rounded-full text-[10px] font-medium ${tone}`} title={d.error ?? undefined}>{label}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          )}
 
           <section className="bg-white border border-dvivid-border rounded-card p-5">
             <h3 className="text-sm font-semibold text-dvivid-text-primary mb-3">Recommended SOP Angle</h3>

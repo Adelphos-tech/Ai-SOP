@@ -10,9 +10,11 @@ import { getProfileByIntakeToken, updateProfilerIntake, updateProfilerProfile } 
 import { getOpenAIClient } from "@/lib/ai/openai-client";
 import { emitEvent } from "@/lib/observability/events";
 import {
-  readAutopilot, evaluateStudentAnswersForFollowUp, applyRound2ToGapStatuses,
+  readAutopilot, evaluateStudentAnswersForFollowUp, applyRound2ToGapStatuses, mergeGapStatuses,
   type AutopilotData, type FollowUpDecision,
 } from "@/lib/profiler/intake-followup";
+import { getProfilerProfile } from "@/lib/profiler/profiler-store";
+import { STUDENT_UPLOAD_MAX_FILES, studentUploadCount } from "@/lib/profiler/student-upload";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -81,6 +83,13 @@ function publicDto(rec: any) {
       id: q.id, prompt: q.prompt, hint: q.hint ?? null, category: q.category ?? null, required: true,
       draftAnswer: answersById.get(q.id) ?? null,
     })) : [],
+    // Optional missing-document slots — never block submission.
+    requestedDocuments: open ? (ap.requestedDocuments ?? []).map(d => ({
+      id: d.id, label: d.label, reason: d.reason,
+      status: d.status === "failed" ? "pending" : d.status,
+      note: d.note ?? null, fileName: d.fileName ?? null,
+    })) : [],
+    uploadsRemaining: open ? Math.max(0, STUDENT_UPLOAD_MAX_FILES - studentUploadCount(rec)) : 0,
   };
 }
 
@@ -189,11 +198,11 @@ export async function POST(request: NextRequest, { params }: Params) {
     const evaluatedAt = ap.evaluatedAt ?? nowIso;
 
     if (decision?.needsFollowUp) {
-      await saveAutopilot(rec, {
-        ...ap, autopilotState: "awaiting_followup", followUpRound: 1,
-        followUpQuestions: decision.followUpQuestions, gapStatuses: decision.gapStatuses,
+      await saveAutopilot(rec, cur => ({
+        autopilotState: "awaiting_followup", followUpRound: 1,
+        followUpQuestions: decision!.followUpQuestions, gapStatuses: mergeGapStatuses(cur.gapStatuses, decision!.gapStatuses),
         evaluatedAt, evaluation,
-      });
+      }));
       return jsonNoStore({
         ok: true, step: 2,
         followUpQuestions: decision.followUpQuestions.map(q => ({ id: q.id, prompt: q.prompt, hint: q.hint, category: q.category, required: true, draftAnswer: null })),
@@ -201,11 +210,11 @@ export async function POST(request: NextRequest, { params }: Params) {
     }
 
     const submittedAt = new Date();
-    await saveAutopilot(rec, {
-      ...ap, autopilotState: "ready_for_sop", followUpRound: ap.followUpRound ?? 0,
-      gapStatuses: decision?.gapStatuses ?? ap.gapStatuses ?? [],
+    await saveAutopilot(rec, cur => ({
+      autopilotState: "ready_for_sop", followUpRound: cur.followUpRound ?? 0,
+      gapStatuses: decision ? mergeGapStatuses(cur.gapStatuses, decision.gapStatuses) : cur.gapStatuses ?? [],
       evaluatedAt, evaluation, completedAt: submittedAt.toISOString(),
-    });
+    }));
     const ok = await updateProfilerIntake(rec.id, { status: "SUBMITTED", submittedAt });
     if (!ok) return jsonNoStore({ error: "Could not save your answers — please try again.", code: "SAVE_FAILED" }, { status: 500 });
     return jsonNoStore({ ok: true, step: "done", submittedAt: submittedAt.toISOString() });
@@ -215,8 +224,15 @@ export async function POST(request: NextRequest, { params }: Params) {
   }
 }
 
-async function saveAutopilot(rec: any, autopilot: AutopilotData) {
-  await updateProfilerProfile(rec.id, { profile: { ...(rec.profile ?? {}), autopilot } });
+/**
+ * Apply an autopilot patch on top of the LATEST stored profile — a
+ * background student-upload merge may have rewritten profile_json
+ * since this request read it.
+ */
+async function saveAutopilot(rec: any, patch: (cur: AutopilotData) => Partial<AutopilotData>) {
+  const fresh = (await getProfilerProfile(rec.id)) ?? rec;
+  const cur = readAutopilot(fresh);
+  await updateProfilerProfile(rec.id, { profile: { ...(fresh.profile ?? {}), autopilot: { ...cur, ...patch(cur) } } });
 }
 
 /** Round 2 (final) — no AI call. Answered follow-ups are appended; skipped ones become write-around. */
@@ -235,11 +251,11 @@ async function submitRound2(rec: any, ap: AutopilotData, answers: any[]) {
   const followUpIds = new Set(followUps.map(q => q.id));
   const kept = (Array.isArray(rec.answers) ? rec.answers : []).filter((a: any) => !followUpIds.has(a?.questionId));
   const submittedAt = new Date();
-  await saveAutopilot(rec, {
-    ...ap, autopilotState: "ready_for_sop",
-    gapStatuses: applyRound2ToGapStatuses(ap.gapStatuses, followUps, answeredIds),
+  await saveAutopilot(rec, cur => ({
+    autopilotState: "ready_for_sop",
+    gapStatuses: mergeGapStatuses(cur.gapStatuses, applyRound2ToGapStatuses(cur.gapStatuses, followUps, answeredIds)),
     completedAt: submittedAt.toISOString(),
-  });
+  }));
   const ok = await updateProfilerIntake(rec.id, { answers: [...kept, ...round2], status: "SUBMITTED", submittedAt });
   if (!ok) return jsonNoStore({ error: "Could not save your answers — please try again.", code: "SAVE_FAILED" }, { status: 500 });
   emitEvent("profiler_followup_round2", { profileId: rec.id, answered: answeredIds.size, skipped: followUps.length - answeredIds.size });

@@ -29,6 +29,8 @@ export interface SopGenerateInput {
   customInstructions?: string | null;
   includeStudentAnswers: boolean;
   guidelineResolution?: GuidelineResolution | null;
+  /** Details the student confirmed they can't provide — the SOP writes around them. */
+  unavailableDetails?: string[] | null;
 }
 
 export interface SopGenerateResult {
@@ -123,7 +125,7 @@ function buildGuidelinesBlock(r: GuidelineResolution | null | undefined, degreeL
   return `SOP STRUCTURE — Universal SOP Format (no official university guidelines found):\n${u.structure.map((s, i) => `${i + 1}. ${s}`).join("\n")}\nCover these sections in order while respecting the counselor's word limit.`;
 }
 
-function buildSystemPrompt(cal: EnglishCalibration | null | undefined, resolution: GuidelineResolution | null | undefined, degreeLevel: string | null): string {
+function buildSystemPrompt(cal: EnglishCalibration | null | undefined, resolution: GuidelineResolution | null | undefined, degreeLevel: string | null, hasUnavailable = false): string {
   const tier = cal?.tier ?? "BAND_6_5";
   const t = IELTS_TIERS[tier];
   const levelDesc = cal?.manualOverride && cal.manualOverride !== "Auto"
@@ -144,7 +146,7 @@ LANGUAGE CALIBRATION — the SOP must read like this student's own writing, neve
 FACT DISCIPLINE — zero invention:
 - Official document facts (dates, institutions, grades, scores, employers) come ONLY from the verified profile — never invent, round or merge them.
 - Student questionnaire answers supply motivation, personal decisions, career goals and gap explanations — use their substance, elevate the phrasing to the calibrated register.
-- If a fact is missing, write around it rather than fabricating it.
+- If a fact is missing, write around it rather than fabricating it.${hasUnavailable ? "\n- unavailableDetails lists things the student confirmed they cannot provide right now — write smoothly around them; never invent, estimate or imply those facts." : ""}
 
 ${buildGuidelinesBlock(resolution, degreeLevel)}
 
@@ -173,12 +175,13 @@ export async function generateSop(input: SopGenerateInput): Promise<SopGenerateR
     studentAnswers: answersBlock,
     universityGuidelines: input.guidelineResolution && input.guidelineResolution.mode.startsWith("official")
       ? input.guidelineResolution.guidelines : null,
+    ...(input.unavailableDetails?.length ? { unavailableDetails: input.unavailableDetails } : {}),
   };
 
   const res: any = await (input.client as any).responses.create({
     model: profilerSopModel(),
     input: [
-      { role: "system", content: [{ type: "input_text", text: buildSystemPrompt(input.englishCalibration, input.guidelineResolution, input.degreeLevel) }] },
+      { role: "system", content: [{ type: "input_text", text: buildSystemPrompt(input.englishCalibration, input.guidelineResolution, input.degreeLevel, !!input.unavailableDetails?.length) }] },
       { role: "user", content: [{ type: "input_text", text: JSON.stringify(userPayload) }] },
     ],
     text: { format: { type: "text" } },

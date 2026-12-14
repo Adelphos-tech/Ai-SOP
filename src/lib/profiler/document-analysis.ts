@@ -14,6 +14,7 @@
 // and forbidden by the extraction schema instructions.
 
 import type OpenAI from "openai";
+import type { RequestedDocumentState } from "./autopilot-state";
 import type { EnglishSubScores } from "./ielts-calibration";
 
 export const profilerModel = () => process.env.OPENAI_MODEL_PROFILER || "gpt-6.1-sol";
@@ -93,6 +94,8 @@ export interface AnalysisSynthesis {
     recommendedSopAngle: { openingHook: string; narrativeArc: string; careerGoals: string };
   };
   suggestedQuestions: SuggestedQuestionShape[];
+  /** Official verification documents genuinely missing from the upload set (≤4). */
+  requestedDocuments?: { label: string; reason: string; targetsGapTitle: string | null }[];
 }
 
 // ---------- PII redaction ----------
@@ -183,7 +186,7 @@ export const STAGE_B_SCHEMA = {
   strict: true,
   schema: {
     type: "object", additionalProperties: false,
-    required: ["candidateProfile", "conflicts", "profileBrief", "suggestedQuestions"],
+    required: ["candidateProfile", "conflicts", "profileBrief", "suggestedQuestions", "requestedDocuments"],
     properties: {
       candidateProfile: {
         type: "object", additionalProperties: false,
@@ -267,6 +270,18 @@ export const STAGE_B_SCHEMA = {
           },
         },
       },
+      requestedDocuments: {
+        type: "array",
+        items: {
+          type: "object", additionalProperties: false,
+          required: ["label", "reason", "targetsGapTitle"],
+          properties: {
+            label: { type: "string" },
+            reason: { type: "string" },
+            targetsGapTitle: { anyOf: [{ type: "string" }, { type: "null" }] },
+          },
+        },
+      },
     },
   },
 } as const;
@@ -295,7 +310,8 @@ For every resolved disagreement add a conflicts[] entry {field, chosenValue, cho
 - Never fabricate missing totals across partial semester marksheets — list the semesters present and flag that the cumulative CGPA is missing.
 - profileBrief: honest executiveSummary; strengths[] cards; gapsAndRisks[] each with practical mitigation advice; recommendedSopAngle {openingHook, narrativeArc, careerGoals}.
 - suggestedQuestions: between 4 and 7 short, student-friendly questions. Combine core SOP prompts (motivation for the field, why this program/university, short & long-term goals) with targeted questions triggered by specific findings (e.g. a timeline gap, their personal role in a standout project, a field switch). Category should describe the intent (Motivation, Goals, Gap Explanation, Project Depth, etc.).
-- For every suggestedQuestions item set "required": true ONLY when the question is essential to a strong, admissions-ready SOP (typically 3–5 of the 4–7): always required are Motivation (why this field), Program Fit (why this program/university), Goals (short- and long-term career goals), and any critical Gap Explanation, Field Switch or Academic Risk question triggered by the documents. Set required: false for secondary/supporting questions (extra project deep-dives beyond the primary project, optional links/repos, nice-to-have background) so students are not overwhelmed.`;
+- For every suggestedQuestions item set "required": true ONLY when the question is essential to a strong, admissions-ready SOP (typically 3–5 of the 4–7): always required are Motivation (why this field), Program Fit (why this program/university), Goals (short- and long-term career goals), and any critical Gap Explanation, Field Switch or Academic Risk question triggered by the documents. Set required: false for secondary/supporting questions (extra project deep-dives beyond the primary project, optional links/repos, nice-to-have background) so students are not overwhelmed.
+- requestedDocuments: at most 4 OFFICIAL verification documents that are genuinely missing from the upload set and would let the SOP state a fact with confidence — e.g. "Official Experience / Internship Letter", "Original Class XII Marksheet", "Official Final Transcript / Consolidated Marksheet", "Official English Test Scorecard". label = short document name; reason = one friendly line telling the student why it helps (e.g. "Helps verify your exact work dates for the SOP"); targetsGapTitle = the matching gapsAndRisks title or null. Return an empty array when nothing important is missing. NEVER request passports, Aadhaar, PAN, SSN or any government ID, bank statements, salary slips, tax returns or any financial record.`;
 
 const STAGE_B_MERGE_SYSTEM = `You are merging NEW documents into an EXISTING admissions candidate profile.
 
@@ -313,7 +329,8 @@ Rules:
 - Preserve correct existing facts; only change values the new documents contradict or improve.
 - profileBrief: fully refreshed executiveSummary; strengths[] cards; gapsAndRisks[] each with practical mitigation advice (drop resolved gaps); recommendedSopAngle {openingHook, narrativeArc, careerGoals}.
 - suggestedQuestions: ONLY NEW questions triggered by findings in the NEW documents (newly discovered gaps, credentials to explain, new roles/projects to deepen). Do NOT restate existing questions — return an empty array if the new docs raise nothing new. Category should describe the intent (Motivation, Goals, Gap Explanation, Project Depth, etc.).
-- Set "required": true ONLY if the new documents exposed a newly discovered critical gap, conflict or field switch that must be explained in the SOP; otherwise mark the follow-up required: false.`;
+- Set "required": true ONLY if the new documents exposed a newly discovered critical gap, conflict or field switch that must be explained in the SOP; otherwise mark the follow-up required: false.
+- requestedDocuments: official verification documents STILL missing after these new files (at most 4, same rules — never government IDs or financial records); empty array when nothing important is missing.`;
 
 // ---------- OpenAI call ----------
 
@@ -622,4 +639,34 @@ export function applySmartRequiredDefaults<T extends { prompt: string; category?
     const hay = `${q.category ?? ""} ${q.prompt}`;
     return REQUIRED_QUESTION_RES.some((re) => re.test(hay)) ? { ...q, required: true } : q;
   });
+}
+
+// ---------- requested-document sanitizer ----------
+
+export const MAX_REQUESTED_DOCUMENTS = 4;
+
+/** Never ask a student for government IDs or financial records — even if the model does. */
+const FORBIDDEN_DOC_RE = /passport|aadha+r|\bpan\b|pan card|\bssn\b|social security|government[\s-]?(issued\s)?id|national id|identity (card|proof)|\bid proof|voter|driv(ing|er'?s) licen[cs]e|birth certificate|bank|financial|finance|income|salary|pay ?slip|tax|\bitr\b|sponsor|affidavit|net worth|loan|credit card|fund/i;
+
+export type RequestedDocument = RequestedDocumentState;
+
+export function sanitizeRequestedDocuments(raw: unknown): RequestedDocument[] {
+  const seen = new Set<string>();
+  const out: RequestedDocument[] = [];
+  for (const d of Array.isArray(raw) ? raw : []) {
+    const label = typeof (d as any)?.label === "string" ? (d as any).label.trim().slice(0, 100) : "";
+    const reason = typeof (d as any)?.reason === "string" ? (d as any).reason.trim().slice(0, 200) : "";
+    if (!label || FORBIDDEN_DOC_RE.test(`${label} ${reason}`)) continue;
+    const key = label.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const gap = (d as any)?.targetsGapTitle;
+    out.push({
+      id: `doc-${out.length + 1}`, label, reason: reason || "Helps verify details in your SOP.",
+      required: false, targetsGapTitle: typeof gap === "string" && gap.trim() ? gap.trim() : null,
+      status: "pending",
+    });
+    if (out.length >= MAX_REQUESTED_DOCUMENTS) break;
+  }
+  return out;
 }

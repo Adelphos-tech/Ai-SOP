@@ -31,6 +31,110 @@ interface FollowUpQ {
   draftAnswer: string | null;
 }
 
+interface RequestedDoc {
+  id: string;
+  label: string;
+  reason: string;
+  status: "pending" | "processing" | "uploaded" | "unavailable";
+  note: string | null;
+  fileName: string | null;
+}
+
+const DOC_ACCEPT = ".pdf,.jpg,.jpeg,.png,.docx";
+const DOC_MAX_BYTES = 10 * 1024 * 1024;
+
+/** Optional missing-document slots — uploading or skipping never blocks submission. */
+function DocumentSlots({ token, docs, uploadsRemaining, onChange }: {
+  token: string; docs: RequestedDoc[]; uploadsRemaining: number;
+  onChange: (id: string, patch: Partial<RequestedDoc>, uploadsUsed?: number) => void;
+}) {
+  const [busy, setBusy] = useState<Record<string, boolean>>({});
+  const [errs, setErrs] = useState<Record<string, string>>({});
+  const [notes, setNotes] = useState<Record<string, string>>(() => Object.fromEntries(docs.map(d => [d.id, d.note ?? ""])));
+  if (!docs.length) return null;
+
+  const setErr = (id: string, msg: string) => setErrs(e => ({ ...e, [id]: msg }));
+
+  async function upload(d: RequestedDoc, file: File | undefined) {
+    if (!file) return;
+    setErr(d.id, "");
+    const ext = file.name.slice(file.name.lastIndexOf(".")).toLowerCase();
+    if (![".pdf", ".jpg", ".jpeg", ".png", ".docx"].includes(ext)) return setErr(d.id, "Please upload a PDF, JPG, PNG or Word (DOCX) file.");
+    if (file.size > DOC_MAX_BYTES) return setErr(d.id, `This file is ${(file.size / 1048576).toFixed(1)} MB — the limit is 10 MB.`);
+    if (uploadsRemaining <= 0) return setErr(d.id, "You've reached the upload limit — your counselor will take it from here.");
+    setBusy(b => ({ ...b, [d.id]: true }));
+    try {
+      const form = new FormData();
+      form.append("documentId", d.id);
+      form.append("file", file);
+      const res = await fetch(`/api/public/intake/${token}/upload`, { method: "POST", body: form });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Upload failed — please try again.");
+      onChange(d.id, { status: "processing", fileName: file.name, note: null }, 1);
+    } catch (e: any) {
+      setErr(d.id, e?.message ?? "Upload failed — please try again.");
+    } finally { setBusy(b => ({ ...b, [d.id]: false })); }
+  }
+
+  async function markUnavailable(d: RequestedDoc, unavailable: boolean, note?: string) {
+    setErr(d.id, "");
+    try {
+      const res = await fetch(`/api/public/intake/${token}/upload`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ documentId: d.id, unavailable, note: note ?? notes[d.id] ?? "" }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Could not save — please try again.");
+      onChange(d.id, { status: unavailable ? "unavailable" : "pending", note: unavailable ? (note ?? notes[d.id] ?? null) : null });
+    } catch (e: any) { setErr(d.id, e?.message ?? "Could not save — please try again."); }
+  }
+
+  return (
+    <div className="mt-7">
+      <p className="text-sm font-semibold text-dvivid-text-primary">Optional: a few documents that would help</p>
+      <p className="text-xs text-dvivid-text-muted mt-0.5">Upload if you have them handy (PDF, JPG, PNG or DOCX, up to 10 MB). You can still submit without them.</p>
+      <div className="mt-3 space-y-3">
+        {docs.map(d => {
+          const done = d.status === "processing" || d.status === "uploaded";
+          return (
+            <div key={d.id} className="border border-dvivid-border rounded-card p-3.5">
+              <p className="text-sm font-medium text-dvivid-text-primary">{d.label}</p>
+              <p className="text-xs text-dvivid-text-muted mt-0.5">{d.reason}</p>
+              {done ? (
+                <p className="mt-2 text-xs text-dvivid-success font-medium">
+                  ✓ Uploaded{d.fileName ? ` — ${d.fileName}` : ""}{d.status === "processing" ? " · checking it automatically" : ""}
+                </p>
+              ) : (
+                <div className="mt-2.5 flex flex-wrap items-center gap-3">
+                  {d.status !== "unavailable" && (
+                    <label className={`inline-flex items-center px-3.5 py-2 rounded-button text-xs font-semibold border border-dvivid-primary text-dvivid-primary ${busy[d.id] ? "opacity-60" : "cursor-pointer hover:bg-dvivid-primary-light"}`}>
+                      {busy[d.id] ? "Uploading…" : "Upload File"}
+                      <input type="file" accept={DOC_ACCEPT} className="hidden" disabled={busy[d.id]}
+                        onChange={e => { upload(d, e.target.files?.[0]); e.target.value = ""; }} />
+                    </label>
+                  )}
+                  <label className="flex items-center gap-1.5 text-xs text-dvivid-text-secondary">
+                    <input type="checkbox" checked={d.status === "unavailable"} onChange={e => markUnavailable(d, e.target.checked)} />
+                    I don&apos;t have this right now
+                  </label>
+                </div>
+              )}
+              {d.status === "unavailable" && (
+                <input value={notes[d.id] ?? ""} maxLength={200}
+                  onChange={e => setNotes(n => ({ ...n, [d.id]: e.target.value }))}
+                  onBlur={() => { if ((notes[d.id] ?? "") !== (d.note ?? "")) markUnavailable(d, true, notes[d.id] ?? ""); }}
+                  placeholder="Optional note — e.g. Waiting on HR"
+                  className="mt-2 w-full px-3 py-2 border border-dvivid-border rounded-input text-xs focus:outline-none focus:shadow-focus" />
+              )}
+              {errs[d.id] && <p className="mt-1.5 text-xs text-dvivid-error" role="alert">{errs[d.id]}</p>}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 interface IntakeDto {
   candidateName: string;
   targetUniversity: string | null;
@@ -43,6 +147,8 @@ interface IntakeDto {
   step?: 1 | 2;
   questions: IntakeQuestion[];
   followUpQuestions?: FollowUpQ[];
+  requestedDocuments?: RequestedDoc[];
+  uploadsRemaining?: number;
 }
 
 function StateCard({ title, body, tone }: { title: string; body: string; tone: "ok" | "warn" | "err" }) {
@@ -294,6 +400,13 @@ export default function IntakePage() {
                     ))}
                   </div>
 
+                  <DocumentSlots token={token} docs={dto.requestedDocuments ?? []} uploadsRemaining={dto.uploadsRemaining ?? 0}
+                    onChange={(id, patch, used) => setDto(d => d ? {
+                      ...d,
+                      requestedDocuments: (d.requestedDocuments ?? []).map(x => x.id === id ? { ...x, ...patch } : x),
+                      uploadsRemaining: Math.max(0, (d.uploadsRemaining ?? 0) - (used ?? 0)),
+                    } : d)} />
+
                   {error && <p className="mt-4 text-sm text-dvivid-error" role="alert">{error}</p>}
 
                   <button
@@ -341,6 +454,13 @@ export default function IntakePage() {
                       </div>
                     ))}
                   </div>
+
+                  <DocumentSlots token={token} docs={dto.requestedDocuments ?? []} uploadsRemaining={dto.uploadsRemaining ?? 0}
+                    onChange={(id, patch, used) => setDto(d => d ? {
+                      ...d,
+                      requestedDocuments: (d.requestedDocuments ?? []).map(x => x.id === id ? { ...x, ...patch } : x),
+                      uploadsRemaining: Math.max(0, (d.uploadsRemaining ?? 0) - (used ?? 0)),
+                    } : d)} />
 
                   {error && <p className="mt-4 text-sm text-dvivid-error" role="alert">{error}</p>}
 
