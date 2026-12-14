@@ -174,9 +174,9 @@ async function main() {
       fetcher: echo({ status: 402, body: () => ({ error: true, error_msg: "Upgrade to a paid plan to use Apex" }) }),
     });
     assert.equal(out.kind, "ERROR");
-    if (out.kind === "ERROR") assert.match(out.message, /paid plan/i);
+    if (out.kind === "ERROR") assert.match(out.message, /plan tier/i);
     const evs = await getOperationEvents(opId);
-    assert.ok(evs.length > 0 && evs.every(e => e.status === "UNKNOWN")); // held for reconciliation, never settled
+    assert.ok(evs.length > 0 && evs.every(e => e.status === "REFUNDED")); // pre-processing 4xx is provably unbilled — reservation refunded, never settled
   });
 
   // ---------- detectors ----------

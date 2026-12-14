@@ -241,7 +241,7 @@ function NextActionCard(props: {
 
 interface ScoreRow { label: string; value: number; max: number }
 
-function scoreRowsFor(sub: any): ScoreRow[] | null {
+export function scoreRowsFor(sub: any): ScoreRow[] | null {
   if (!sub) return null;
   const parts: [string, any][] = [
     ["L", sub.listening], ["R", sub.reading], ["W", sub.writing], ["S", sub.speaking],
@@ -252,7 +252,12 @@ function scoreRowsFor(sub: any): ScoreRow[] | null {
 
   const test = String(sub.test ?? "").toLowerCase();
   const toefl = test.includes("toefl");
-  const toeflNewScale = toefl && overall != null && overall <= 6;
+  // New 1–6 TOEFL scale: trust overall when present; otherwise infer it from
+  // the section scores themselves (a real max section ≤ 6 means the new scale).
+  const topSection = nums.length ? Math.max(...nums.map(([, v]) => Number(v))) : null;
+  const toeflNewScale = toefl && (overall != null
+    ? overall <= 6
+    : topSection != null && topSection > 0 && topSection <= 6);
   let sectionMax = 9;
   let overallMax = 9;
   if (toefl) { sectionMax = toeflNewScale ? 6 : 30; overallMax = toeflNewScale ? 6 : 120; }

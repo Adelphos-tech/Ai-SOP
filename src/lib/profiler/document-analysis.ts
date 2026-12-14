@@ -418,11 +418,18 @@ export function preflightProfilerFiles(files: ProfilerUploadFile[]): {
 } {
   const warnings: FileResult[] = [];
   const analyzable: ProfilerUploadFile[] = [];
-  const warnFor = (f: ProfilerUploadFile): string | null =>
-    f.size > MAX_PROFILER_FILE_BYTES ? "File exceeds 10 MB — skipped."
-      : !fileKind(f.fileName, f.mime) ? "Unsupported file type — skipped."
-      : f.buffer.length === 0 ? "Empty file — skipped."
-      : null;
+  const warnFor = (f: ProfilerUploadFile): string | null => {
+    const declared = fileKind(f.fileName, f.mime);
+    if (f.size > MAX_PROFILER_FILE_BYTES) return "File exceeds 10 MB — skipped.";
+    if (!declared) return "Unsupported file type — skipped.";
+    if (f.buffer.length === 0) return "Empty file — skipped.";
+    // Magic-byte parity with the student upload path: binary types must carry
+    // their real signature ("text" is exempt — plain text has no magic bytes).
+    if (declared !== "text" && magicKind(f.buffer) !== declared) {
+      return "File content doesn't match its extension — skipped.";
+    }
+    return null;
+  };
   for (const f of files) {
     const warn = warnFor(f);
     if (warn) warnings.push({ fileName: f.fileName, documentType: null, status: "warning", warning: warn });

@@ -97,6 +97,22 @@ jobs:
       - name: TypeScript type check
         run: npx tsc --noEmit
 
+      # Feature suites — mocked MySQL, no live DB needed (same preload as staging.yml).
+      - name: Feature suites (profiler, admin, resilience, writing-review)
+        env:
+          NODE_OPTIONS: --import ./tests/mysql2-mock-preload.mjs
+        run: |
+          for t in profiler-phase1 profiler-phase2 profiler-upgrades \
+                   profiler-university-guidelines profiler-autopilot profiler-delivery \
+                   profiler-student-initial-upload analyze-resilience \
+                   admin-student-database admin-users counselor-settings \
+                   universities-management writing-review-spend-ledger \
+                   ryne-403-and-stale-run ryne-models generation-errors-copy \
+                   generation-ui-terminal security-hardening; do
+            echo "=== $t ==="
+            npx tsx "tests/$t.test.ts"
+          done
+
       - name: Run Phase 33 tests
         run: npx tsx tests/phase-33-document-generation-integration-tests.ts
 

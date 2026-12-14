@@ -217,10 +217,12 @@ const CSV_HEADERS = [
   "Stage", "Counselor", "WhatsApp Sent", "Created", "Updated",
 ];
 
-/** Neutralize spreadsheet formula injection on leading = + - @ (and tab/CR inside values). */
+/** Neutralize spreadsheet formula injection: a leading = + - @, a leading
+ *  tab/CR, or any of those formula chars hidden behind leading whitespace or
+ *  quotes (e.g. "\t=cmd", "  @SUM(A1)") — all get a ' prefix. */
 const csvCell = (v: string | number | null | undefined): string => {
   let s = v == null ? "" : String(v);
-  if (/^[=+\-@]/.test(s)) s = `'${s}`;
+  if (/^[=+\-@\t\r]/.test(s) || /^[\s'"]+[=+\-@]/.test(s)) s = `'${s}`;
   return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 };
 
