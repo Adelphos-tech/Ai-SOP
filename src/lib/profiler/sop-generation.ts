@@ -123,12 +123,18 @@ function buildGuidelinesBlock(r: GuidelineResolution | null | undefined, degreeL
   return `SOP STRUCTURE — Universal SOP Format (no official university guidelines found):\n${u.structure.map((s, i) => `${i + 1}. ${s}`).join("\n")}\nCover these sections in order while respecting the counselor's word limit.`;
 }
 
-function buildSystemPrompt(tier: IeltsTierId, resolution: GuidelineResolution | null | undefined, degreeLevel: string | null): string {
+function buildSystemPrompt(cal: EnglishCalibration | null | undefined, resolution: GuidelineResolution | null | undefined, degreeLevel: string | null): string {
+  const tier = cal?.tier ?? "BAND_6_5";
   const t = IELTS_TIERS[tier];
+  const levelDesc = cal?.manualOverride && cal.manualOverride !== "Auto"
+    ? `${t.displayName} (CEFR ${t.cefrShort}) — level set manually by the counselor`
+    : cal?.sourceSummary && !cal.sourceSummary.startsWith("Default")
+      ? `${t.displayName} (CEFR ${t.cefrShort} — based on ${cal.sourceSummary})`
+      : `${t.displayName} (CEFR ${t.cefrShort}) — calibrated default; no English test on file`;
   const ornate = ["BAND_5_5_6_0", "BAND_6_5"].includes(tier)
     ? `\n- NEVER use these ornate words (above this band): ${ORNATE_WORDS.join(", ")}`
     : "";
-  return `You write a Statement of Purpose for a university applicant whose demonstrated English writing level is ${t.label} (${t.cefr}).
+  return `You write a Statement of Purpose for a university applicant whose demonstrated English writing level is ${levelDesc}.
 
 LANGUAGE CALIBRATION — the SOP must read like this student's own writing, never above it:
 - ${t.sentenceGuidance}
@@ -172,7 +178,7 @@ export async function generateSop(input: SopGenerateInput): Promise<SopGenerateR
   const res: any = await (input.client as any).responses.create({
     model: profilerSopModel(),
     input: [
-      { role: "system", content: [{ type: "input_text", text: buildSystemPrompt(tier, input.guidelineResolution, input.degreeLevel) }] },
+      { role: "system", content: [{ type: "input_text", text: buildSystemPrompt(input.englishCalibration, input.guidelineResolution, input.degreeLevel) }] },
       { role: "user", content: [{ type: "input_text", text: JSON.stringify(userPayload) }] },
     ],
     text: { format: { type: "text" } },

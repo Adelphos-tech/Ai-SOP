@@ -21,7 +21,7 @@ import {
 } from "../src/lib/profiler/ielts-calibration";
 import { getOpenAIClient } from "../src/lib/ai/openai-client";
 import { generateSop, degreeKeyFor, resolveWordTarget } from "../src/lib/profiler/sop-generation";
-import { IELTS_TIERS } from "../src/lib/profiler/ielts-calibration";
+import { IELTS_TIERS, recalibrateIfAuto, computeEnglishCalibration } from "../src/lib/profiler/ielts-calibration";
 
 let pass = 0, fail = 0;
 async function check(name: string, fn: () => void | Promise<void>) {
@@ -313,11 +313,11 @@ async function main() {
 
   await check("calibrationDisplayBasis: 'No test detected · Default 6.5' vs (est.) conversions", async () => {
     const noTest = computeEnglishCalibration({ subScores: null });
-    assert.equal(calibrationDisplayBasis(noTest), "No test detected · Default 6.5");
+    assert.equal(calibrationDisplayBasis(noTest), "No test detected · Default B2+");
     const toefl = computeEnglishCalibration({ subScores: { test: "TOEFL", writing: 24 } });
-    assert.equal(calibrationDisplayBasis(toefl), "Estimated from TOEFL iBT Writing 24");
+    assert.equal(calibrationDisplayBasis(toefl), "TOEFL iBT (Writing 24/30)");
     const ielts = computeEnglishCalibration({ subScores: { test: "IELTS", writing: 6.0, overall: 7.0 } });
-    assert.equal(calibrationDisplayBasis(ielts), "IELTS Writing 6.0");
+    assert.equal(calibrationDisplayBasis(ielts), "IELTS 7.0 (Writing 6.0)");
   });
 
   // ---------- guidelines polish: degree matcher, word-limit priority, CEFR ----------
@@ -394,6 +394,59 @@ async function main() {
 
   await check("IELTS 8.0+ CEFR label is C1–C2", () => {
     assert.equal(IELTS_TIERS.BAND_8_0_PLUS.cefr, "C1–C2 (very good–expert user)");
+  });
+  await check("SOP prompt is test-agnostic: TOEFL student → Strong Academic (C1), no IELTS wording", async () => {
+    const cal = computeEnglishCalibration({ subScores: { test: "TOEFL", listening: 6, reading: 5, writing: 5, speaking: 4.5, overall: 5 } });
+    let captured: any = null;
+    const client: any = { responses: { create: async (o: any) => { captured = o; return { output: [], output_text: "Draft.", usage: {} }; } } };
+    await generateSop({
+      client, profile: {}, brief: {}, answers: null,
+      englishCalibration: cal, targetUniversity: "MIT", targetProgram: "MS", degreeLevel: null,
+      wordLimit: 900, customInstructions: null, includeStudentAnswers: false, guidelineResolution: null,
+    });
+    const text: string = captured.input[0].content[0].text;
+    assert.match(text, /Strong Academic \(CEFR C1 — based on TOEFL iBT 5\/6 \(Writing 5\/6\)\)/);
+    assert.doesNotMatch(text, /IELTS/i);
+    assert.doesNotMatch(text, /ornate words/i, "BAND_7_0_7_5 must not get the banned-word block");
+    const noTest = computeEnglishCalibration({});
+    let captured2: any = null;
+    const client2: any = { responses: { create: async (o: any) => { captured2 = o; return { output: [], output_text: "Draft.", usage: {} }; } } };
+    await generateSop({
+      client: client2, profile: {}, brief: {}, answers: null,
+      englishCalibration: noTest, targetUniversity: "MIT", targetProgram: "MS", degreeLevel: null,
+      wordLimit: 900, customInstructions: null, includeStudentAnswers: false, guidelineResolution: null,
+    });
+    const text2: string = captured2.input[0].content[0].text;
+    assert.match(text2, /Competent \(CEFR B2\+\)/);
+    assert.doesNotMatch(text2, /IELTS/i);
+    // manual override stated cleanly
+    const mo = computeEnglishCalibration({ subScores: null, manualOverride: "8.0" });
+    let captured3: any = null;
+    const client3: any = { responses: { create: async (o: any) => { captured3 = o; return { output: [], output_text: "Draft.", usage: {} }; } } };
+    await generateSop({
+      client: client3, profile: {}, brief: {}, answers: null,
+      englishCalibration: mo, targetUniversity: "MIT", targetProgram: "MS", degreeLevel: null,
+      wordLimit: 900, customInstructions: null, includeStudentAnswers: false, guidelineResolution: null,
+    });
+    assert.match(captured3.input[0].content[0].text, /Advanced–Expert \(CEFR C1–C2\) — level set manually/);
+  });
+
+  await check("backward compat: stored Auto calibration re-derives to new mapping (Shivaraj case)", () => {
+    // A profile saved before the fix stored TOEFL 1–6 scores under the legacy mapping.
+    const stored: any = {
+      tier: "BAND_5_5_6_0", basis: "Estimated from TOEFL iBT Writing 5",
+      calibratedBand: 5.5, gapNote: null, manualOverride: "Auto", estimated: true,
+      subScores: { test: "TOEFL", listening: 6, reading: 5, writing: 5, speaking: 4.5, overall: 5 },
+    };
+    const fresh = recalibrateIfAuto(stored);
+    assert.equal(fresh!.tier, "BAND_7_0_7_5", "TOEFL 5/6 → Strong Academic (C1)");
+    assert.equal(fresh!.sourceSummary, "TOEFL iBT 5/6 (Writing 5/6)");
+    // manual override never recomputed
+    const overridden = recalibrateIfAuto({ ...stored, manualOverride: "8.0", tier: "BAND_8_0_PLUS" });
+    assert.equal(overridden!.tier, "BAND_8_0_PLUS");
+    // old stored records without sourceSummary still load
+    const legacy = recalibrateIfAuto({ tier: "BAND_6_5", manualOverride: "Auto", subScores: { test: "IELTS", writing: 6.5 } } as any);
+    assert.equal(legacy!.tier, "BAND_6_5");
   });
 
   console.log(`\n${pass} passed, ${fail} failed`);

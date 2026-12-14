@@ -11,14 +11,14 @@ import { useParams, useRouter } from "next/navigation";
 import {
   PageContainer, PrimaryButton, SecondaryButton, LoadingRows, ErrorState,
 } from "@/components/ui";
-import { MANUAL_OVERRIDE_VALUES, calibrationDisplayBasis, type ManualOverride } from "@/lib/profiler/ielts-calibration";
+import { calibrationDisplayBasis, englishTestDisplay, CANONICAL_OVERRIDE_VALUE, OVERRIDE_OPTIONS, type ManualOverride } from "@/lib/profiler/ielts-calibration";
 import MergeDocumentsPanel from "@/components/profiler/MergeDocumentsPanel";
 import { useVisibilityPolling } from "@/lib/profiler/use-visibility-polling";
 import { UniversityCombobox } from "@/components/profiler/UniversityCombobox";
 
 const TIER_LABEL: Record<string, string> = {
-  BAND_5_5_6_0: "Band 5.5–6.0", BAND_6_5: "Band 6.5",
-  BAND_7_0_7_5: "Band 7.0–7.5", BAND_8_0_PLUS: "Band 8.0+",
+  BAND_5_5_6_0: "Modest–Competent (B1–B2)", BAND_6_5: "Competent (B2+)",
+  BAND_7_0_7_5: "Strong Academic (C1)", BAND_8_0_PLUS: "Advanced–Expert (C1–C2)",
 };
 type Tab = "profile" | "brief" | "questions" | "sop";
 
@@ -81,28 +81,28 @@ function EditableCard({ title, subtitle, onRemove, children }: {
 // ---------- calibration pill ----------
 
 function CalibrationPill({ cal, onOverride }: { cal: any; onOverride: (v: ManualOverride) => void }) {
-  const s = cal?.subScores;
-  const bands = s ? [
-    s.listening != null && `L ${s.listening}`,
-    s.reading != null && `R ${s.reading}`,
-    s.writing != null && `W ${s.writing}`,
-    s.speaking != null && `S ${s.speaking}`,
-    s.overall != null && `O ${s.overall}`,
-  ].filter(Boolean).join(" · ") : null;
+  const disp = englishTestDisplay(cal?.subScores);
+  const noTest = !disp?.parts;
+  const autoLabel = noTest
+    ? "Auto (no test → B2+ default)"
+    : `Auto (from ${cal?.sourceSummary ?? cal?.basis ?? "test"} → ${({ BAND_5_5_6_0: "B1–B2", BAND_6_5: "B2+", BAND_7_0_7_5: "C1", BAND_8_0_PLUS: "C1–C2" } as Record<string, string>)[cal?.tier] ?? ""})`;
+  const selectValue = cal?.manualOverride && cal.manualOverride !== "Auto"
+    ? (CANONICAL_OVERRIDE_VALUE[cal.manualOverride] ?? "Auto")
+    : "Auto";
   return (
     <div className="flex items-center gap-2 flex-wrap">
       <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-dvivid-primary-light text-dvivid-primary text-xs font-medium"
         title={calibrationDisplayBasis(cal)}>
-        IELTS Calibration: {TIER_LABEL[cal?.tier] ?? "—"}
-        {cal?.estimated && cal?.subScores && <span className="text-dvivid-text-muted">(est.)</span>}
-        {!cal?.subScores && cal?.manualOverride === "Auto" && <span className="text-dvivid-text-muted">· no test</span>}
+        English Level: {TIER_LABEL[cal?.tier] ?? "—"}
+        {noTest && cal?.manualOverride === "Auto" && <span className="text-dvivid-text-muted">(default)</span>}
       </span>
-      {bands && <span className="text-[11px] text-dvivid-text-secondary">{s?.test}: {bands}</span>}
+      {disp?.parts && <span className="text-[11px] text-dvivid-text-secondary">{disp.label}: {disp.parts}</span>}
       {cal?.gapNote && <span className="text-[11px] text-dvivid-warning" title={cal.gapNote}>⚠ writing gap</span>}
-      <select value={cal?.manualOverride ?? "Auto"} onChange={e => onOverride(e.target.value as ManualOverride)}
+      <select value={selectValue} onChange={e => onOverride(e.target.value as ManualOverride)}
         className="px-2 py-1 border border-dvivid-border rounded text-[11px] text-dvivid-text-secondary focus:outline-none"
-        title="Override the detected calibration">
-        {MANUAL_OVERRIDE_VALUES.map(v => <option key={v} value={v}>{v === "Auto" ? "Auto" : `Override: ${v}`}</option>)}
+        title="Override the detected English level">
+        <option value="Auto">{autoLabel}</option>
+        {OVERRIDE_OPTIONS.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
       </select>
     </div>
   );
@@ -471,7 +471,7 @@ export default function ProfilerDetailPage() {
     setMergeOpen(false);
     if (qs.length && fresh?.status !== "SUBMITTED" && fresh?.status !== "SOP_READY") setNewSuggestions(qs);
     const parts = [`Merged ${sum.mergedFiles ?? 0} new document${(sum.mergedFiles ?? 0) === 1 ? "" : "s"}`];
-    if (sum.ieltsChanged && fresh?.englishCalibration) parts.push(`IELTS updated to ${TIER_LABEL[fresh.englishCalibration.tier] ?? "a new band"}`);
+    if (sum.ieltsChanged && fresh?.englishCalibration) parts.push(`English level updated to ${TIER_LABEL[fresh.englishCalibration.tier] ?? "a new level"}`);
     if (sum.resolvedGaps > 0) parts.push(`${sum.resolvedGaps} gap${sum.resolvedGaps === 1 ? "" : "s"} resolved`);
     if (sum.warnings > 0) parts.push(`${sum.warnings} file${sum.warnings === 1 ? "" : "s"} skipped`);
     let text = parts.join(" · ");
@@ -938,7 +938,7 @@ export default function ProfilerDetailPage() {
               className="mt-3 w-full px-3 py-2 border border-dvivid-border rounded-input text-sm focus:outline-none focus:shadow-focus disabled:opacity-60" />
             <div className="mt-3 flex items-center gap-3">
               <PrimaryButton onClick={generateSopDraft} disabled={generating}>
-                {generating ? `Generating… ${fmtElapsed(genElapsed)}` : rec.sopText || sopDraft ? "Regenerate IELTS-Calibrated SOP" : "Generate IELTS-Calibrated SOP"}
+                {generating ? `Generating… ${fmtElapsed(genElapsed)}` : rec.sopText || sopDraft ? "Regenerate Calibrated SOP" : "Generate Calibrated SOP"}
               </PrimaryButton>
               {generating && <span className="text-xs text-dvivid-text-muted">Drafting at the calibrated register — typically 30–90s.</span>}
             </div>
@@ -961,7 +961,7 @@ export default function ProfilerDetailPage() {
 
               {sopReport && (
                 <div className={`border rounded-card p-4 ${sopReport.aligned ? "border-dvivid-success/40 bg-dvivid-success-light/30" : "border-dvivid-warning/40 bg-dvivid-warning-light/30"}`}>
-                  <p className="text-xs font-semibold uppercase tracking-wide mb-2 text-dvivid-text-secondary">Language Level Match</p>
+                  <p className="text-xs font-semibold uppercase tracking-wide mb-2 text-dvivid-text-secondary">English-Level Calibration</p>
                   <div className="flex flex-wrap gap-x-6 gap-y-1 text-sm text-dvivid-text-secondary">
                     <span>Target: <b>{TIER_LABEL[rec.englishCalibration?.tier] ?? "—"}</b></span>
                     <span>Words: <b>{sopReport.wordCount}</b>{rec.sopMeta?.wordLimit ? ` / ${rec.sopMeta.wordLimit}` : ""}</span>

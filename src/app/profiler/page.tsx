@@ -29,10 +29,10 @@ interface ProfileRow {
 }
 
 const TIER_LABEL: Record<string, string> = {
-  BAND_5_5_6_0: "IELTS 5.5–6.0",
-  BAND_6_5: "IELTS 6.5",
-  BAND_7_0_7_5: "IELTS 7.0–7.5",
-  BAND_8_0_PLUS: "IELTS 8.0+",
+  BAND_5_5_6_0: "Modest–Competent (B1–B2)",
+  BAND_6_5: "Competent (B2+)",
+  BAND_7_0_7_5: "Strong Academic (C1)",
+  BAND_8_0_PLUS: "Advanced–Expert (C1–C2)",
 };
 const STATUS_LABEL: Record<string, string> = {
   DRAFT: "Draft", AWAITING_STUDENT: "Awaiting Student",
@@ -278,7 +278,7 @@ export default function ProfilerPage() {
     <PageContainer>
       <PageHeader
         title="Smart Profiler"
-        subtitle="Upload a candidate's documents — the AI builds an editable profile, a profile brief, IELTS calibration and ready-to-send questions."
+        subtitle="Upload a candidate's documents — the AI builds an editable profile, a profile brief, English-level calibration and ready-to-send questions."
         action={view === "profiles"
           ? <PrimaryButton onClick={() => setUploadOpen(v => !v)}>+ Upload &amp; Analyze Documents</PrimaryButton>
           : undefined}
@@ -314,7 +314,7 @@ export default function ProfilerPage() {
           >
             <input ref={inputRef} type="file" multiple accept={ACCEPT} className="hidden"
               onChange={e => { addFiles(e.target.files); e.target.value = ""; }} />
-            <p className="text-sm font-medium text-dvivid-text-primary">Drop transcripts, resume, IELTS report, certificates here</p>
+            <p className="text-sm font-medium text-dvivid-text-primary">Drop transcripts, resume, IELTS / TOEFL / PTE score report, certificates here</p>
             <p className="text-xs text-dvivid-text-muted mt-1">or click to browse — PDF, DOCX, TXT, JPG, PNG, WEBP · up to 15 files · 10 MB each · 35 MB total</p>
           </div>
 
@@ -445,7 +445,7 @@ export default function ProfilerPage() {
               <tr className="border-b border-dvivid-border-light bg-dvivid-surface-alt text-left text-xs text-dvivid-text-muted">
                 <th className="px-4 py-2.5 font-medium">Candidate</th>
                 <th className="px-4 py-2.5 font-medium">Target Program</th>
-                <th className="px-4 py-2.5 font-medium">IELTS Tier</th>
+                <th className="px-4 py-2.5 font-medium">English Level</th>
                 <th className="px-4 py-2.5 font-medium">Questions</th>
                 <th className="px-4 py-2.5 font-medium">Status</th>
                 <th className="px-4 py-2.5 font-medium">Updated</th>

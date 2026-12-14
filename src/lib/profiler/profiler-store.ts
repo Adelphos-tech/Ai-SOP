@@ -6,6 +6,7 @@
 // future ALTER is required.
 
 import { randomUUID } from "crypto";
+import { recalibrateIfAuto } from "./ielts-calibration";
 import { getDbPool } from "../application/db";
 import type { EnglishCalibration } from "./ielts-calibration";
 
@@ -172,7 +173,7 @@ export async function listProfilerProfiles(search?: string): Promise<ProfilerLis
       candidateName: r.candidate_name,
       targetProgram: r.target_program ?? null,
       status: r.status,
-      ieltsTier: cal?.tier ?? null,
+      ieltsTier: recalibrateIfAuto(cal)?.tier ?? null,
       questionCount: Array.isArray(qs) ? qs.length : 0,
       updatedAt: r.updated_at instanceof Date ? r.updated_at.toISOString() : String(r.updated_at),
     };

@@ -157,14 +157,17 @@ export const STAGE_A_SCHEMA = {
           { type: "null" },
           {
             type: "object", additionalProperties: false,
-            required: ["test", "listening", "reading", "writing", "speaking", "overall"],
+            required: ["test", "listening", "reading", "writing", "speaking", "overall", "production", "cefr", "scale"],
             properties: {
-              test: { type: "string", enum: ["IELTS", "TOEFL", "PTE", "DUOLINGO", "OTHER"] },
+              test: { type: "string", enum: ["IELTS", "TOEFL", "PTE", "DUOLINGO", "CAMBRIDGE", "OET", "CELPIP", "CEFR", "OTHER"] },
               listening: { anyOf: [{ type: "number" }, { type: "null" }] },
               reading: { anyOf: [{ type: "number" }, { type: "null" }] },
               writing: { anyOf: [{ type: "number" }, { type: "null" }] },
               speaking: { anyOf: [{ type: "number" }, { type: "null" }] },
               overall: { anyOf: [{ type: "number" }, { type: "null" }] },
+              production: { anyOf: [{ type: "number" }, { type: "null" }] },
+              cefr: { anyOf: [{ type: "string" }, { type: "null" }] },
+              scale: { anyOf: [{ type: "string" }, { type: "null" }] },
             },
           },
         ],
@@ -276,7 +279,8 @@ Classify the documentType, then extract ONLY facts visible in the document. Neve
 
 Rules:
 - Fill every field; use null when the document doesn't show it. Set "source" to the file name.
-- englishTest: fill ONLY for IELTS/TOEFL/PTE/Duolingo score reports, with the exact sub-scores shown.
+- englishTest: fill ONLY for English proficiency score reports — IELTS (0–9), TOEFL iBT on EITHER the new 1.0–6.0 scale or the legacy 0–120 scale, PTE Academic (10–90), Duolingo English Test (10–160), Cambridge (140–230), OET or CELPIP — with the exact numeric sub-scores shown. Never convert, rescale or invent scores.
+- For TOEFL put the report's printed scale in "scale" (e.g. "1-6" or "0-120"); for Duolingo put the Production sub-score in "production"; for a stated CEFR level (A1–C2) put it in "cefr".
 - NEVER extract government or financial identifiers (passport numbers, Aadhaar, PAN, SSN, bank accounts) — omit them entirely.
 - summary: one sentence describing what this document is.`;
 

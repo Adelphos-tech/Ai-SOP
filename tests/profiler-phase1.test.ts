@@ -12,8 +12,12 @@ import { GET as listProfiles } from "../src/app/api/profiler/profiles/route";
 import { GET as getProfile, PATCH as patchProfile, DELETE as deleteProfile } from "../src/app/api/profiler/profiles/[id]/route";
 import { POST as analyze } from "../src/app/api/profiler/analyze/route";
 import {
-  computeEnglishCalibration, bandToTier,
-  toeflWritingToBand, pteWritingToBand, duolingoToBand,
+  computeEnglishCalibration,
+  bandToTier,
+  IELTS_TIERS,
+  recalibrateIfAuto,
+  englishTestDisplay,
+  toeflScaleIs2026,
 } from "../src/lib/profiler/ielts-calibration";
 import {
   analyzeSingleFile, analyzeFiles, synthesizeProfile, redactSensitiveIds,
@@ -91,19 +95,20 @@ async function main() {
   await check("Writing-weighted: Overall 7.0 + Writing 6.0 → BAND_5_5_6_0 with gap note", () => {
     const c = computeEnglishCalibration({ subScores: { test: "IELTS", listening: 7.5, reading: 7.0, writing: 6.0, speaking: 7.0, overall: 7.0 } });
     assert.equal(c.tier, "BAND_5_5_6_0");
-    assert.equal(c.calibratedBand, 6.0);
+    assert.equal(c.calibratedBand, 5.75);
     assert.match(c.gapNote ?? "", /Overall 7 but Writing 6/i);
+    assert.equal(c.sourceSummary, "IELTS 7.0 (Writing 6.0)");
   });
-  await check("TOEFL fallback → estimated band, labeled", () => {
+  await check("TOEFL legacy → direct tier from Writing", () => {
     const c = computeEnglishCalibration({ subScores: { test: "TOEFL", writing: 25, overall: 100 } });
-    assert.equal(c.tier, "BAND_7_0_7_5");
-    assert.equal(c.estimated, true);
-    assert.match(c.basis, /Estimated from TOEFL/);
+    assert.equal(c.tier, "BAND_6_5");
+    assert.equal(c.estimated, false);
+    assert.match(c.sourceSummary, /TOEFL iBT 100\/120 \(Writing 25\/30\)/);
   });
-  await check("PTE fallback → estimated", () => {
+  await check("PTE → direct tier from Writing", () => {
     const c = computeEnglishCalibration({ subScores: { test: "PTE", writing: 60 } });
     assert.equal(c.tier, "BAND_6_5");
-    assert.equal(c.estimated, true);
+    assert.equal(c.estimated, false);
   });
   await check("manual override 8.0 → BAND_8_0_PLUS regardless of scores", () => {
     const c = computeEnglishCalibration({
@@ -118,11 +123,97 @@ async function main() {
     assert.equal(c.tier, "BAND_6_5");
     assert.equal(c.estimated, true);
   });
-  await check("band mapping sanity (toefl/pte/duolingo/tier)", () => {
-    assert.equal(toeflWritingToBand(30), 8.0);
-    assert.equal(pteWritingToBand(50), 6.0);
-    assert.equal(duolingoToBand(130), 7.5);
+  await check("band mapping sanity (tier boundaries)", () => {
     assert.equal(bandToTier(7.5), "BAND_7_0_7_5");
+    assert.equal(bandToTier(6.5), "BAND_6_5");
+    assert.equal(bandToTier(8.0), "BAND_8_0_PLUS");
+    assert.equal(bandToTier(6.0), "BAND_5_5_6_0");
+  });
+
+  /* ---------- universal multi-test calibration ---------- */
+  const tierOf = (subScores: any, manualOverride?: any) =>
+    computeEnglishCalibration({ subScores, manualOverride }).tier;
+
+  await check("TOEFL iBT 2026 1–6 scale: Writing prioritized, all-bands coverage", () => {
+    // Shivaraj's report: L 6 · R 5 · W 5 · S 4.5 · O 5 → Strong Academic (C1)
+    assert.equal(tierOf({ test: "TOEFL", listening: 6, reading: 5, writing: 5, speaking: 4.5, overall: 5 }), "BAND_7_0_7_5");
+    assert.equal(tierOf({ test: "TOEFL", writing: 4.0, overall: 4.0 }), "BAND_5_5_6_0");
+    assert.equal(tierOf({ test: "TOEFL", writing: 4.5 }), "BAND_6_5");
+    assert.equal(tierOf({ test: "TOEFL", overall: 4.5 }), "BAND_6_5");
+    assert.equal(tierOf({ test: "TOEFL", writing: 5.5 }), "BAND_7_0_7_5");
+    assert.equal(tierOf({ test: "TOEFL", writing: 6.0, overall: 6 }), "BAND_8_0_PLUS");
+    // declared scale overrides numeric ambiguity
+    assert.equal(tierOf({ test: "TOEFL", overall: 5, scale: "1-6" }), "BAND_7_0_7_5");
+    const c = computeEnglishCalibration({ subScores: { test: "TOEFL", listening: 6, reading: 5, writing: 5, speaking: 4.5, overall: 5 } });
+    assert.equal(c.sourceSummary, "TOEFL iBT 5/6 (Writing 5/6)");
+  });
+
+  await check("TOEFL legacy 0–120 scale: any score >6 → legacy tables", () => {
+    assert.equal(tierOf({ test: "TOEFL", writing: 21, overall: 75 }), "BAND_5_5_6_0");
+    assert.equal(tierOf({ test: "TOEFL", writing: 24, overall: 88 }), "BAND_6_5");
+    assert.equal(tierOf({ test: "TOEFL", writing: 27, overall: 102 }), "BAND_7_0_7_5");
+    assert.equal(tierOf({ test: "TOEFL", writing: 30, overall: 115 }), "BAND_8_0_PLUS");
+    // overall fallback when writing absent
+    assert.equal(tierOf({ test: "TOEFL", overall: 80 }), "BAND_5_5_6_0");
+    assert.equal(tierOf({ test: "TOEFL", overall: 88 }), "BAND_6_5");
+    assert.equal(tierOf({ test: "TOEFL", overall: 100 }), "BAND_7_0_7_5");
+    assert.equal(tierOf({ test: "TOEFL", overall: 110 }), "BAND_8_0_PLUS");
+    // declared legacy scale wins even when all scores ≤6
+    assert.equal(tierOf({ test: "TOEFL", overall: 5, scale: "0-120" }), "BAND_5_5_6_0");
+  });
+
+  await check("IELTS 0–9: writing priority + overall fallback", () => {
+    assert.equal(tierOf({ test: "IELTS", writing: 6.0, overall: 7.0 }), "BAND_5_5_6_0");
+    assert.equal(tierOf({ test: "IELTS", writing: 6.5 }), "BAND_6_5");
+    assert.equal(tierOf({ test: "IELTS", overall: 7.0 }), "BAND_7_0_7_5");
+    assert.equal(tierOf({ test: "IELTS", writing: 8.0 }), "BAND_8_0_PLUS");
+  });
+
+  await check("PTE 10–90: writing + overall tables", () => {
+    assert.equal(tierOf({ test: "PTE", overall: 54 }), "BAND_5_5_6_0");
+    assert.equal(tierOf({ test: "PTE", overall: 60 }), "BAND_6_5");
+    assert.equal(tierOf({ test: "PTE", overall: 70 }), "BAND_7_0_7_5");
+    assert.equal(tierOf({ test: "PTE", overall: 80 }), "BAND_8_0_PLUS");
+    assert.equal(tierOf({ test: "PTE", writing: 58, overall: 70 }), "BAND_5_5_6_0", "writing prioritized over higher overall");
+    assert.equal(tierOf({ test: "PTE", writing: 65 }), "BAND_6_5");
+    assert.equal(tierOf({ test: "PTE", writing: 75 }), "BAND_7_0_7_5");
+    assert.equal(tierOf({ test: "PTE", writing: 85 }), "BAND_8_0_PLUS");
+    const c = computeEnglishCalibration({ subScores: { test: "PTE", overall: 68, writing: 70 } });
+    assert.equal(c.sourceSummary, "PTE 68 (Writing 70)");
+  });
+
+  await check("Duolingo 10–160: production + overall", () => {
+    assert.equal(tierOf({ test: "DUOLINGO", overall: 115 }), "BAND_5_5_6_0");
+    assert.equal(tierOf({ test: "DUOLINGO", overall: 125 }), "BAND_6_5");
+    assert.equal(tierOf({ test: "DUOLINGO", overall: 135 }), "BAND_7_0_7_5");
+    assert.equal(tierOf({ test: "DUOLINGO", overall: 150 }), "BAND_8_0_PLUS");
+    assert.equal(tierOf({ test: "DUOLINGO", production: 140, overall: 115 }), "BAND_7_0_7_5", "production prioritized");
+    const c = computeEnglishCalibration({ subScores: { test: "DUOLINGO", overall: 135 } });
+    assert.equal(c.sourceSummary, "DET 135");
+  });
+
+  await check("Cambridge 140–230 + direct CEFR", () => {
+    assert.equal(tierOf({ test: "CAMBRIDGE", overall: 170 }), "BAND_5_5_6_0");
+    assert.equal(tierOf({ test: "CAMBRIDGE", overall: 180 }), "BAND_6_5");
+    assert.equal(tierOf({ test: "CAMBRIDGE", overall: 190 }), "BAND_7_0_7_5");
+    assert.equal(tierOf({ test: "CAMBRIDGE", overall: 210 }), "BAND_8_0_PLUS");
+    assert.equal(tierOf({ test: "CEFR", cefr: "B1" }), "BAND_5_5_6_0");
+    assert.equal(tierOf({ test: "CEFR", cefr: "B2" }), "BAND_6_5");
+    assert.equal(tierOf({ test: "CEFR", cefr: "C1" }), "BAND_7_0_7_5");
+    assert.equal(tierOf({ test: "CEFR", cefr: "C2" }), "BAND_8_0_PLUS");
+    assert.equal(tierOf({ test: "C1" }), "BAND_7_0_7_5", "bare CEFR level as test name");
+  });
+
+  await check("universal tier metadata + default source summary", () => {
+    assert.equal(IELTS_TIERS.BAND_7_0_7_5.displayName, "Strong Academic");
+    assert.equal(IELTS_TIERS.BAND_7_0_7_5.cefrShort, "C1");
+    assert.match(IELTS_TIERS.BAND_8_0_PLUS.equivalentsSummary, /TOEFL 6.0/);
+    const d = computeEnglishCalibration({});
+    assert.equal(d.sourceSummary, "Default (no test uploaded)");
+    // manual override stays universal-aware and wins over scores
+    const m = computeEnglishCalibration({ subScores: { test: "IELTS", writing: 5.5 }, manualOverride: "7.0" });
+    assert.equal(m.tier, "BAND_7_0_7_5");
+    assert.match(m.sourceSummary, /Manual override.*Strong Academic/);
   });
 
   /* ---------- file kind / magic ---------- */

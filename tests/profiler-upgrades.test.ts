@@ -190,7 +190,7 @@ async function main() {
     // manual IELTS override preserved over newly detected scores
     assert.equal(saved!.englishCalibration.manualOverride, "7.0");
     assert.equal(saved!.englishCalibration.tier, "BAND_7_0_7_5");
-    assert.equal(saved!.englishCalibration.basis, "Manual override — Band 7.0");
+    assert.equal(saved!.englishCalibration.basis, "Manual override — Strong Academic (C1)");
     // existing SOP flagged stale
     assert.equal(saved!.sopMeta.staleAfterMerge, true);
     assert.ok(saved!.sopMeta.lastMergedAt);
@@ -209,7 +209,7 @@ async function main() {
     assert.equal(res.status, 200);
     assert.equal(data.summary.ieltsChanged, true);
     const saved = await getProfilerProfile(p!.id);
-    assert.equal(saved!.englishCalibration.calibratedBand, 7.5, "new official IELTS wins");
+    assert.equal(saved!.englishCalibration.calibratedBand, 7.25, "new official IELTS wins");
     assert.equal(saved!.status, "SUBMITTED", "submitted link untouched");
     assert.equal(saved!.intakeToken, "merge-tok");
     // no SOP exists → no stale flag

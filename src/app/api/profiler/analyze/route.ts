@@ -111,7 +111,7 @@ async function runAnalysis(input: AnalysisInput): Promise<AnalysisOutcome> {
   // ---- English calibration from extracted sub-scores ----
   const english: EnglishSubScores | null = fileResults
     .map((f) => f.extraction?.englishTest)
-    .find((e): e is EnglishSubScores => !!e && (e.writing != null || e.overall != null)) ?? null;
+    .find((e): e is EnglishSubScores => !!e && (e.writing != null || e.overall != null || e.production != null || e.cefr != null)) ?? null;
   const englishCalibration = computeEnglishCalibration({ subScores: english });
 
   const questions: SuggestedQuestion[] = (stageB.synthesis.suggestedQuestions ?? [])

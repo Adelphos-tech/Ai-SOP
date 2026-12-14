@@ -1,3 +1,4 @@
+import { recalibrateIfAuto } from "@/lib/profiler/ielts-calibration";
 // ============================================================
 // POST /api/profiler/profiles/[id]/generate-sop — IELTS-calibrated
 // SOP draft grounded in the saved profile + student answers.
@@ -56,7 +57,7 @@ export async function POST(request: NextRequest, { params }: Params) {
       profile: rec.profile,
       brief: rec.brief,
       answers: includeStudentAnswers ? rec.answers : null,
-      englishCalibration: rec.englishCalibration,
+      englishCalibration: recalibrateIfAuto(rec.englishCalibration) ?? rec.englishCalibration,
       targetUniversity: rec.targetUniversity,
       targetProgram: rec.targetProgram,
       degreeLevel: rec.degreeLevel,
@@ -78,7 +79,7 @@ export async function POST(request: NextRequest, { params }: Params) {
       wordCount: result.calibrationReport.wordCount,
       wordLimit: result.appliedWordLimit,
       requestedWordLimit: wordLimit,
-      appliedTier: rec.englishCalibration?.tier ?? "BAND_6_5",
+      appliedTier: recalibrateIfAuto(rec.englishCalibration)?.tier ?? "BAND_6_5",
       calibrationReport: result.calibrationReport,
       usedStudentAnswers: includeStudentAnswers && Array.isArray(rec.answers) && rec.answers.length > 0,
       customInstructions: body?.customInstructions?.trim() || null,

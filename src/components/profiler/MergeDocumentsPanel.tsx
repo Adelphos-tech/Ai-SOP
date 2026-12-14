@@ -154,7 +154,7 @@ export default function MergeDocumentsPanel({
       >
         <input ref={inputRef} type="file" multiple accept={ACCEPT} className="hidden"
           onChange={(e) => { addFiles(e.target.files); e.target.value = ""; }} />
-        <p className="text-sm font-medium text-dvivid-text-primary">Drop transcripts, IELTS report, experience letters here</p>
+        <p className="text-sm font-medium text-dvivid-text-primary">Drop transcripts, IELTS / TOEFL / PTE score report, experience letters here</p>
         <p className="text-xs text-dvivid-text-muted mt-1">or click to browse — PDF, DOCX, TXT, JPG, PNG, WEBP · up to 15 files · 10 MB each · 35 MB total</p>
       </div>
 

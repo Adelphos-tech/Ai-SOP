@@ -7,7 +7,7 @@ import { jsonNoStore, requireUser } from "@/lib/auth/rbac";
 import {
   deleteProfilerProfile, getProfilerProfile, updateProfilerProfile, updateProfilerIntake,
 } from "@/lib/profiler/profiler-store";
-import { computeEnglishCalibration, evaluateSopCalibration, MANUAL_OVERRIDE_VALUES } from "@/lib/profiler/ielts-calibration";
+import { computeEnglishCalibration, evaluateSopCalibration, recalibrateIfAuto, MANUAL_OVERRIDE_VALUES } from "@/lib/profiler/ielts-calibration";
 import { normalizeOfficialDomain } from "@/lib/profiler/university-guidelines";
 
 export const runtime = "nodejs";
@@ -21,6 +21,16 @@ export async function GET(request: NextRequest, { params }: Params) {
     const { id } = await params;
     const profile = await getProfilerProfile(id);
     if (!profile) return jsonNoStore({ error: "Profile not found.", code: "NOT_FOUND" }, { status: 404 });
+    // Re-derive calibration under current rules so older profiles pick up
+    // fixed test mappings on load (manual overrides are never touched).
+    const fresh = recalibrateIfAuto(profile.englishCalibration);
+    if (fresh && fresh !== profile.englishCalibration) {
+      profile.englishCalibration = fresh;
+      const old = (await getProfilerProfile(id))?.englishCalibration;
+      if (old?.tier !== fresh.tier || old?.sourceSummary !== fresh.sourceSummary) {
+        await updateProfilerProfile(id, { englishCalibration: fresh });
+      }
+    }
     return jsonNoStore({ profile });
   } catch (error: any) {
     if (error instanceof AuthError) return authErrorResponse(error);
@@ -82,7 +92,7 @@ export async function PATCH(request: NextRequest, { params }: Params) {
     // Inline SOP draft edits — recompute word count + calibration report.
     let sopSaved = false;
     if (typeof body.sopText === "string") {
-      const tier = existing.englishCalibration?.tier ?? "BAND_6_5";
+      const tier = recalibrateIfAuto(existing.englishCalibration)?.tier ?? "BAND_6_5";
       const report = evaluateSopCalibration(body.sopText, tier);
       sopSaved = await updateProfilerIntake(id, {
         sopText: body.sopText,

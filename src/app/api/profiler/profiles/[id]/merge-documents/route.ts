@@ -132,7 +132,7 @@ async function runMerge(input: MergeInput): Promise<MergeOutcome> {
   //      but keep a counselor's manual override unless cleared. ----
   const mergedEnglish: EnglishSubScores | null = newFileResults
     .map((f) => f.extraction?.englishTest)
-    .find((e): e is EnglishSubScores => !!e && (e.writing != null || e.overall != null))
+    .find((e): e is EnglishSubScores => !!e && (e.writing != null || e.overall != null || e.production != null || e.cefr != null))
     ?? existing.englishCalibration?.subScores
     ?? null;
   const englishCalibration = computeEnglishCalibration({
