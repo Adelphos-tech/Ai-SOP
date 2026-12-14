@@ -20,13 +20,13 @@ import {
 } from "@/lib/auth/user-management";
 
 interface RouteContext {
-  params: { id: string };
+  params: Promise<{ id: string }>;
 }
 
 export async function PATCH(request: NextRequest, { params }: RouteContext) {
   try {
     const actor = await requireAdmin(request);
-    const targetId = params.id;
+    const targetId = (await params).id;
 
     const target = await findConsultantById(targetId);
     if (!target) {

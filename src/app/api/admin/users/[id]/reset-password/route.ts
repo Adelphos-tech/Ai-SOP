@@ -16,14 +16,14 @@ import {
 const MIN_PASSWORD_LENGTH = 8;
 
 interface RouteContext {
-  params: { id: string };
+  params: Promise<{ id: string }>;
 }
 
 export async function POST(request: NextRequest, { params }: RouteContext) {
   try {
     await requireAdmin(request);
 
-    const target = await findConsultantById(params.id);
+    const target = await findConsultantById((await params).id);
     if (!target) {
       return jsonNoStore({ error: "User not found.", code: "USER_NOT_FOUND" }, { status: 404 });
     }

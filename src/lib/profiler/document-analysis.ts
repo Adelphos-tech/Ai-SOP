@@ -452,12 +452,15 @@ const MAGIC: [number[], FileKind][] = [
   [[0x50, 0x4b, 0x03, 0x04], "docx"],                                   // PK zip (docx)
   [[0x89, 0x50, 0x4e, 0x47], "image"],                                  // PNG
   [[0xff, 0xd8, 0xff], "image"],                                        // JPEG
-  [[0x52, 0x49, 0x46, 0x46], "image"],                                  // RIFF (webp)
 ];
 export function magicKind(buffer: Buffer): FileKind | null {
   for (const [sig, kind] of MAGIC) {
     if (buffer.length >= sig.length && sig.every((b, i) => buffer[i] === b)) return kind;
   }
+  // RIFF is a container — only WEBP files are images (WAV/AVI share the header).
+  if (buffer.length >= 12 && buffer[0] === 0x52 && buffer[1] === 0x49
+      && buffer[2] === 0x46 && buffer[3] === 0x46
+      && buffer.toString("ascii", 8, 12) === "WEBP") return "image";
   // plain text heuristic: no NUL bytes in first 4KB
   if (!buffer.subarray(0, 4096).includes(0)) return "text";
   return null;

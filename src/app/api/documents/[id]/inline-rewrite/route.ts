@@ -15,7 +15,7 @@ import {
 import { getApplication, getDocument } from "@/lib/application/application-repository";
 import { inlineRewrite, InlineRewriteInputError } from "@/lib/application/inline-rewrite";
 
-export async function POST(request: NextRequest, { params }: { params: { id: string } }) {
+export async function POST(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {
     // ===== AUTH =====
     let consultant;
@@ -26,7 +26,7 @@ export async function POST(request: NextRequest, { params }: { params: { id: str
       throw e;
     }
 
-    const documentId = params.id;
+    const documentId = (await params).id;
     const doc = await getDocument(documentId);
     if (!doc) {
       return NextResponse.json({ error: "Document not found" }, { status: 404 });

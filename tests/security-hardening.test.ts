@@ -81,6 +81,12 @@ async function main() {
     assert.equal(warnings.length, 0);
     assert.equal(analyzable.length, 4);
   });
+  await check("upload: real .webp accepted, WAV-in-.webp rejected", () => {
+    const webp = Buffer.concat([Buffer.from("RIFF"), Buffer.from([0x10, 0, 0, 0]), Buffer.from("WEBPVP8 ")]);
+    const wav = Buffer.concat([Buffer.from("RIFF"), Buffer.from([0x10, 0, 0, 0]), Buffer.from("WAVEfmt ")]);
+    assert.equal(preflightProfilerFiles([f("a.webp", webp, "image/webp")]).analyzable.length, 1);
+    assert.equal(preflightProfilerFiles([f("b.webp", wav, "image/webp")]).analyzable.length, 0);
+  });
   await check("upload: plain .txt still allowed (no magic bytes exist)", () => {
     const { analyzable } = preflightProfilerFiles([f("notes.txt", Buffer.from("transcript text"), "text/plain")]);
     assert.equal(analyzable.length, 1);
