@@ -16,6 +16,7 @@
 import type OpenAI from "openai";
 import type { RequestedDocumentState } from "./autopilot-state";
 import type { EnglishSubScores } from "./ielts-calibration";
+import { MAX_PROFILER_FILE_BYTES } from "./file-validation";
 
 export const profilerModel = () => process.env.OPENAI_MODEL_PROFILER || "gpt-6.1-sol";
 /** Stage A per-file extraction can run on a cheaper/faster model via env; Stage B keeps profilerModel(). */
@@ -349,15 +350,34 @@ async function callResponses<T>(opts: {
   timeoutMs?: number;
 }): Promise<CallResult<T>> {
   const usage: AnalyzeUsage = { inputTokens: 0, outputTokens: 0 };
-  const res: any = await (opts.client as any).responses.create({
-    model: opts.model,
-    input: [
-      { role: "system", content: [{ type: "input_text", text: opts.system }] },
-      { role: "user", content: opts.content },
-    ],
-    text: { format: { type: "json_schema", name: opts.schema.name, strict: true, schema: opts.schema.schema } },
-    max_output_tokens: opts.maxTokens,
-  }, { signal: opts.signal, timeout: opts.timeoutMs ?? CALL_TIMEOUT_MS, maxRetries: 0 });
+  // One retry on transient failures (timeouts, network blips, 5xx) — they are
+  // by far the most common cause of an otherwise-dead analysis run. The outer
+  // stage budget still bounds total time; an aborted signal never retries.
+  const retryable = (e: any): boolean =>
+    !opts.signal?.aborted
+    && /timeout|timed out|abort|econn|enotfound|eai_again|fetch failed|socket|connreset|429|^5\d\d/.test(
+      `${e?.name ?? ""} ${e?.message ?? ""} ${e?.status ?? e?.code ?? ""}`.toLowerCase());
+  let res: any;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      res = await (opts.client as any).responses.create({
+        model: opts.model,
+        input: [
+          { role: "system", content: [{ type: "input_text", text: opts.system }] },
+          { role: "user", content: opts.content },
+        ],
+        text: { format: { type: "json_schema", name: opts.schema.name, strict: true, schema: opts.schema.schema } },
+        max_output_tokens: opts.maxTokens,
+      }, { signal: opts.signal, timeout: opts.timeoutMs ?? CALL_TIMEOUT_MS, maxRetries: 0 });
+      break;
+    } catch (e: any) {
+      if (attempt === 0 && retryable(e)) {
+        await new Promise((r) => setTimeout(r, 1_500));
+        continue;
+      }
+      throw e;
+    }
+  }
 
   usage.inputTokens = res?.usage?.input_tokens ?? 0;
   usage.outputTokens = res?.usage?.output_tokens ?? 0;
@@ -382,6 +402,34 @@ async function callResponses<T>(opts: {
 // ---------- Stage A: per-file ----------
 
 export type FileKind = "text" | "docx" | "pdf" | "image";
+
+export interface ProfilerUploadFile {
+  index: number; fileName: string; mime: string; size: number; buffer: Buffer;
+}
+
+/**
+ * Cheap pre-AI verdicts — oversized, unsupported or empty files are skipped
+ * with a per-file warning instead of burning an API call. Shared by the
+ * counselor analyze route and the background counselor-analysis runner.
+ */
+export function preflightProfilerFiles(files: ProfilerUploadFile[]): {
+  warnings: FileResult[]; analyzable: ProfilerUploadFile[];
+  warnFor: (f: ProfilerUploadFile) => string | null;
+} {
+  const warnings: FileResult[] = [];
+  const analyzable: ProfilerUploadFile[] = [];
+  const warnFor = (f: ProfilerUploadFile): string | null =>
+    f.size > MAX_PROFILER_FILE_BYTES ? "File exceeds 10 MB — skipped."
+      : !fileKind(f.fileName, f.mime) ? "Unsupported file type — skipped."
+      : f.buffer.length === 0 ? "Empty file — skipped."
+      : null;
+  for (const f of files) {
+    const warn = warnFor(f);
+    if (warn) warnings.push({ fileName: f.fileName, documentType: null, status: "warning", warning: warn });
+    else analyzable.push(f);
+  }
+  return { warnings, analyzable, warnFor };
+}
 
 export function fileKind(fileName: string, mime: string): FileKind | null {
   const ext = fileName.toLowerCase().split(".").pop() ?? "";

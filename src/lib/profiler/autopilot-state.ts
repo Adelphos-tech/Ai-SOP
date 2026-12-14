@@ -11,6 +11,8 @@ export type AutopilotState =
 /** Student-first flow: Link 1 collects documents, the AI analyzes, Link 2 collects answers. */
 export interface InitialUploadData {
   status: "awaiting" | "analyzing" | "analyzed" | "failed";
+  /** Who uploaded the batch — "student" (Link 1) or "counselor" (desk upload). */
+  source?: "student" | "counselor";
   fileCount?: number;
   /** File names/sizes the student sent (bytes are never persisted). */
   files?: { name: string; size: number }[];
@@ -98,7 +100,13 @@ export function autopilotStateFor(rec: { status: string; profile?: any }): Autop
   const a = readAutopilot(rec);
   if (rec.status === "SOP_READY") return "sop_ready";
   if (rec.status === "REVOKED") return "revoked";
-  if (rec.status === "DRAFT") return "draft";
+  if (rec.status === "DRAFT") {
+    // Counselor-upload shells stay DRAFT while the background analysis runs —
+    // surface the transient analyzing/failed states so the UI can react.
+    const s = a.autopilotState;
+    if (s === "analyzing_uploads" || s === "analysis_failed") return s;
+    return "draft";
+  }
   if (rec.status === "SUBMITTED") return "ready_for_sop";
   if (rec.status === "AWAITING_STUDENT") {
     const s = a.autopilotState;

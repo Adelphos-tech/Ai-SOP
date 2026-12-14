@@ -5,7 +5,7 @@
 // ============================================================
 import { getDbPool } from "@/lib/application/db";
 import {
-  ensureProfilerTable, getProfilerProfile, updateProfilerProfile,
+  ensureProfilerTable, getProfilerProfile, updateProfilerProfile, settleStuckAnalysis,
   type ProfilerRecord,
 } from "@/lib/profiler/profiler-store";
 import { autopilotStateFor, readAutopilot, AUTOPILOT_PILL, type AutopilotState } from "@/lib/profiler/autopilot-state";
@@ -20,7 +20,7 @@ export async function listAllStudentRecords(): Promise<ProfilerRecord[]> {
   await ensureProfilerTable();
   const pool = getDbPool();
   const [rows] = await pool.execute(`SELECT * FROM profiler_profiles ORDER BY updated_at DESC`);
-  return (rows as any[]).map(rowToRecordLoose);
+  return Promise.all((rows as any[]).map(rowToRecordLoose).map(settleStuckAnalysis));
 }
 
 // profiler-store's rowToRecord isn't exported — mirror it for the list query.
