@@ -212,8 +212,9 @@ async function exec(sql, params = []) {
     return [row ? [row] : []];
   }
   if (/^SELECT .*FROM profiler_profiles/.test(s)) {
+    const q = String(params[0] ?? "%%");
     const rows = Object.values(store.profilerProfiles ?? {})
-      .filter(r => params[0] === "%%" || String(r.candidate_name ?? "").toLowerCase().includes(params[0].replace(/%/g, "").toLowerCase()))
+      .filter(r => q === "%%" || String(r.candidate_name ?? "").toLowerCase().includes(q.replace(/%/g, "").toLowerCase()))
       .sort(sortByCreatedDesc).map(r => ({ ...r }));
     return [rows];
   }

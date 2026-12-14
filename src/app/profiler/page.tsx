@@ -9,7 +9,7 @@ import { AUTOPILOT_PILL, type AutopilotState } from "@/lib/profiler/autopilot-st
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
-  PageContainer, PageHeader, PrimaryButton, SecondaryButton,
+  PageContainer, PageHeader, PrimaryButton, SecondaryButton, DangerButton,
   LoadingRows, ErrorState, EmptyState,
 } from "@/components/ui";
 import {
@@ -58,6 +58,33 @@ function StatusBadgePill({ status }: { status: string }) {
 }
 
 const ACCEPT = ".pdf,.docx,.txt,.jpg,.jpeg,.png,.webp";
+
+/** Autopilot stages where no document has been analyzed yet — the stored
+ * calibration is just the B2+ default, so the desk shows — instead. */
+const PRE_ANALYSIS_STAGES = new Set<string>(["awaiting_initial_uploads", "analyzing_uploads", "analysis_failed"]);
+
+function DeleteProfileModal({ row, busy, error, onCancel, onConfirm }: {
+  row: { id: string; candidateName: string } | null; busy: boolean; error: string;
+  onCancel: () => void; onConfirm: () => void;
+}) {
+  if (!row) return null;
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-label="Delete profile">
+      <div className="absolute inset-0 bg-black/40" onClick={busy ? undefined : onCancel} />
+      <div className="relative bg-white rounded-card shadow-card w-full max-w-md p-5 sm:p-6">
+        <h2 className="text-base font-semibold text-dvivid-text-primary mb-3">Delete profile?</h2>
+        <p className="text-sm text-dvivid-text-secondary">
+          Delete profile for <b>{row.candidateName}</b>? This permanently removes the profile and disables its student link.
+        </p>
+        {error && <p className="mt-3 text-sm text-dvivid-error" role="alert">{error}</p>}
+        <div className="mt-5 flex items-center gap-3">
+          <DangerButton onClick={onConfirm} disabled={busy}>{busy ? "Deleting…" : "Delete Profile"}</DangerButton>
+          <SecondaryButton onClick={onCancel} disabled={busy}>Cancel</SecondaryButton>
+        </div>
+      </div>
+    </div>
+  );
+}
 
 type FileStatus = "pending" | "reading" | "done" | "warning";
 const FILE_STATUS_LABEL: Record<FileStatus, string> = {
@@ -179,6 +206,9 @@ export default function ProfilerPage() {
 
   const [uploadOpen, setUploadOpen] = useState(false);
   const [newApplicantOpen, setNewApplicantOpen] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<ProfileRow | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState("");
   const [picked, setPicked] = useState<File[]>([]);
   const [fileIssues, setFileIssues] = useState<ProfilerFileRejection[]>([]);
   const [dragging, setDragging] = useState(false);
@@ -361,6 +391,20 @@ export default function ProfilerPage() {
       setAnalyzeError(e?.message ?? "Analysis failed. Please try again.");
       setRunning(false);
     }
+  }
+
+  async function deleteProfile() {
+    if (!deleteTarget || deleting) return;
+    setDeleting(true); setDeleteError("");
+    try {
+      const res = await fetch(`/api/profiler/profiles/${deleteTarget.id}`, { method: "DELETE" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Delete failed — please try again.");
+      setProfiles(prev => prev.filter(p => p.id !== deleteTarget.id));
+      setDeleteTarget(null);
+    } catch (e: any) {
+      setDeleteError(e?.message ?? "Delete failed — please try again.");
+    } finally { setDeleting(false); }
   }
 
   return (
@@ -549,7 +593,7 @@ export default function ProfilerPage() {
                 <tr key={p.id} className="border-b border-dvivid-border-light last:border-0 hover:bg-dvivid-surface-alt/50">
                   <td className="px-4 py-3 font-medium text-dvivid-text-primary">{p.candidateName}</td>
                   <td className="px-4 py-3 text-dvivid-text-secondary">{p.targetProgram ?? "—"}</td>
-                  <td className="px-4 py-3"><TierBadge tier={p.ieltsTier} /></td>
+                  <td className="px-4 py-3"><TierBadge tier={p.autopilotState && PRE_ANALYSIS_STAGES.has(p.autopilotState) ? null : p.ieltsTier} /></td>
                   <td className="px-4 py-3 text-dvivid-text-secondary">{p.questionCount}</td>
                   <td className="px-4 py-3">
                     {p.autopilotState && AUTOPILOT_PILL[p.autopilotState]
@@ -558,7 +602,13 @@ export default function ProfilerPage() {
                   </td>
                   <td className="px-4 py-3 text-xs text-dvivid-text-muted">{new Date(p.updatedAt).toLocaleDateString()}</td>
                   <td className="px-4 py-3 text-right">
-                    <SecondaryButton onClick={() => router.push(`/profiler/${p.id}`)}>Open</SecondaryButton>
+                    <span className="inline-flex items-center gap-1.5">
+                      <SecondaryButton onClick={() => router.push(`/profiler/${p.id}`)}>Open</SecondaryButton>
+                      <button type="button" onClick={() => { setDeleteTarget(p); setDeleteError(""); }}
+                        className="inline-flex items-center px-3 py-1.5 rounded-button border border-dvivid-error/40 text-xs font-medium text-dvivid-error hover:bg-dvivid-error-light/40">
+                        Delete
+                      </button>
+                    </span>
                   </td>
                 </tr>
               ))}
@@ -571,6 +621,9 @@ export default function ProfilerPage() {
         <NewApplicantModal onClose={() => setNewApplicantOpen(false)}
           onCreated={(pid) => router.push(`/profiler/${pid}`)} />
       )}
+
+      <DeleteProfileModal row={deleteTarget} busy={deleting} error={deleteError}
+        onCancel={() => setDeleteTarget(null)} onConfirm={deleteProfile} />
 
       </>)}
     </PageContainer>

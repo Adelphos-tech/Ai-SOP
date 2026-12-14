@@ -9,7 +9,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
 import {
-  PageContainer, PrimaryButton, SecondaryButton, LoadingRows, ErrorState,
+  PageContainer, PrimaryButton, SecondaryButton, DangerButton, LoadingRows, ErrorState,
 } from "@/components/ui";
 import { calibrationDisplayBasis, englishTestDisplay, CANONICAL_OVERRIDE_VALUE, OVERRIDE_OPTIONS, type ManualOverride } from "@/lib/profiler/ielts-calibration";
 import MergeDocumentsPanel from "@/components/profiler/MergeDocumentsPanel";
@@ -437,6 +437,9 @@ export default function ProfilerDetailPage() {
   const [submittedBanner, setSubmittedBanner] = useState<"clean" | "dirty" | null>(null);
   const [retrying, setRetrying] = useState(false);
   const [retryError, setRetryError] = useState("");
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState("");
   const pendingFresh = useRef<any>(null);
   const stateRef = useRef({ rec: null as any, dirty: false, sopDirty: false });
   stateRef.current = { rec, dirty, sopDirty };
@@ -706,6 +709,19 @@ export default function ProfilerDetailPage() {
     try { await navigator.clipboard.writeText(shareUrl); setLinkCopied(true); setTimeout(() => setLinkCopied(false), 2000); } catch { /* clipboard denied */ }
   };
 
+  async function deleteProfile() {
+    setDeleting(true); setDeleteError("");
+    try {
+      const res = await fetch(`/api/profiler/profiles/${id}`, { method: "DELETE" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Delete failed — please try again.");
+      router.push("/profiler");
+    } catch (e: any) {
+      setDeleteError(e?.message ?? "Delete failed — please try again.");
+      setDeleting(false);
+    }
+  }
+
   async function retryAnalysis() {
     setRetrying(true); setRetryError("");
     try {
@@ -918,6 +934,10 @@ export default function ProfilerDetailPage() {
         <PrimaryButton onClick={save} disabled={!dirty || saving}>
           {saving ? "Saving…" : dirty ? "Save Changes ●" : "Save Changes"}
         </PrimaryButton>
+        <button type="button" onClick={() => { setConfirmDelete(true); setDeleteError(""); }}
+          className="px-3 py-2 rounded-button border border-dvivid-error/40 text-xs font-medium text-dvivid-error hover:bg-dvivid-error-light/40">
+          Delete
+        </button>
       </div>
       {notice && <p className={`text-sm mb-3 ${notice === "Saved." ? "text-dvivid-success" : "text-dvivid-error"}`} role="status">{notice}</p>}
 
@@ -1463,6 +1483,23 @@ export default function ProfilerDetailPage() {
       )}
 
       {/* ================= Share Student Questionnaire ================= */}
+      {confirmDelete && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-label="Delete profile">
+          <div className="absolute inset-0 bg-black/40" onClick={deleting ? undefined : () => setConfirmDelete(false)} />
+          <div className="relative bg-white rounded-card shadow-card w-full max-w-md p-5 sm:p-6">
+            <h2 className="text-base font-semibold text-dvivid-text-primary mb-3">Delete profile?</h2>
+            <p className="text-sm text-dvivid-text-secondary">
+              Delete profile for <b>{rec.candidateName}</b>{profile.email ? ` (${profile.email})` : ""}? This permanently removes the profile and disables its student link.
+            </p>
+            {deleteError && <p className="mt-3 text-sm text-dvivid-error" role="alert">{deleteError}</p>}
+            <div className="mt-5 flex items-center gap-3">
+              <DangerButton onClick={deleteProfile} disabled={deleting}>{deleting ? "Deleting…" : "Delete Profile"}</DangerButton>
+              <SecondaryButton onClick={() => setConfirmDelete(false)} disabled={deleting}>Cancel</SecondaryButton>
+            </div>
+          </div>
+        </div>
+      )}
+
       {shareOpen && (
         <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/30 px-4" role="dialog" aria-modal="true" aria-label="Share student questionnaire">
           <div className="w-full max-w-lg bg-white border border-dvivid-border rounded-card shadow-card p-5">

@@ -45,6 +45,11 @@ const ICONS = {
       <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.8} d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
     </svg>
   ),
+  database: (
+    <svg className="w-[18px] h-[18px]" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.8} d="M12 8c4.42 0 8-1.34 8-3s-3.58-3-8-3-8 1.34-8 3 3.58 3 8 3zm8 3c0 1.66-3.58 3-8 3s-8-1.34-8-3m16 6c0 1.66-3.58 3-8 3s-8-1.34-8-3M4 5v12c0 1.66 3.58 3 8 3s8-1.34 8-3V5" />
+    </svg>
+  ),
   users: (
     <svg className="w-[18px] h-[18px]" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
       <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.8} d="M15 19.25a3.5 3.5 0 00-6 0M12 11.75a3 3 0 100-6 3 3 0 000 6zM19.5 19.25a4.98 4.98 0 00-2.5-4.33M16 3.88a3 3 0 010 5.73M4.5 19.25a4.98 4.98 0 012.5-4.33M8 3.88a3 3 0 000 5.73" />
@@ -72,6 +77,8 @@ const NAV_ITEMS: NavItem[] = [
 ];
 
 const ADMIN_NAV_ITEM: NavItem = { href: "/users", label: "Users", icon: ICONS.users };
+// Admin-only visual database over all profiler student records.
+const STUDENT_DB_NAV_ITEM: NavItem = { href: "/student-database", label: "Student Database", icon: ICONS.database };
 // Personal settings — every signed-in counselor and admin.
 const SETTINGS_NAV_ITEM: NavItem = { href: "/settings", label: "Settings", icon: ICONS.settings };
 
@@ -81,7 +88,7 @@ function NavList({ onNavigate }: { onNavigate?: () => void }) {
   const consultant = useCurrentConsultant();
 
   // "Users" is admin-only — every admin API still enforces requireAdmin().
-  const items = consultant?.role === "ADMIN" ? [...NAV_ITEMS, ADMIN_NAV_ITEM, SETTINGS_NAV_ITEM] : [...NAV_ITEMS, SETTINGS_NAV_ITEM];
+  const items = consultant?.role === "ADMIN" ? [...NAV_ITEMS, ADMIN_NAV_ITEM, STUDENT_DB_NAV_ITEM, SETTINGS_NAV_ITEM] : [...NAV_ITEMS, SETTINGS_NAV_ITEM];
 
   const handleClick = (href: string) => (e: React.MouseEvent) => {
     if (!checkGuard(href)) {

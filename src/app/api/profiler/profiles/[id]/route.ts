@@ -5,8 +5,9 @@ import { NextRequest } from "next/server";
 import { AuthError, authErrorResponse } from "@/lib/auth/consultant-session";
 import { jsonNoStore, requireUser } from "@/lib/auth/rbac";
 import {
-  deleteProfilerProfile, getProfilerProfile, updateProfilerProfile, updateProfilerIntake,
+  getProfilerProfile, updateProfilerProfile, updateProfilerIntake,
 } from "@/lib/profiler/profiler-store";
+import { deleteStudentProfile } from "@/lib/profiler/profile-delete";
 import { computeEnglishCalibration, evaluateSopCalibration, recalibrateIfAuto, MANUAL_OVERRIDE_VALUES } from "@/lib/profiler/ielts-calibration";
 import { normalizeOfficialDomain } from "@/lib/profiler/university-guidelines";
 import { getDeliveryConfigStatus } from "@/lib/profiler/student-delivery";
@@ -137,7 +138,17 @@ export async function DELETE(request: NextRequest, { params }: Params) {
     if (existing.createdByConsultantId !== consultant.id && consultant.role !== "ADMIN") {
       return jsonNoStore({ error: "Only the profile's creator or an administrator can delete it.", code: "FORBIDDEN" }, { status: 403 });
     }
-    await deleteProfilerProfile(id);
+    // Never pull the row out from under a background analysis/merge —
+    // admins may override with ?force=1 (background jobs bail safely).
+    const force = consultant.role === "ADMIN"
+      && ["1", "true"].includes(new URL(request.url).searchParams.get("force") ?? "");
+    const result = await deleteStudentProfile(id, { force });
+    if (result === "in_flight") {
+      return jsonNoStore({
+        error: "A document analysis or merge is still running for this profile — wait for it to finish before deleting.",
+        code: "IN_FLIGHT",
+      }, { status: 409 });
+    }
     return jsonNoStore({ ok: true });
   } catch (error: any) {
     if (error instanceof AuthError) return authErrorResponse(error);

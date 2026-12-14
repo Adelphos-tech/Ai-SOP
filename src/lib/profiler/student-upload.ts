@@ -62,6 +62,9 @@ const updateDoc = (docs: RequestedDocumentState[] | undefined, id: string, patch
 // ---- per-profile serial queue ----
 const queues = new Map<string, Promise<void>>();
 
+/** True while a student missing-doc merge is queued/running for the profile. */
+export const isStudentMergeRunning = (profileId: string) => queues.has(profileId);
+
 /** Test/ops helper — resolves once every queued merge for the profile has finished. */
 export async function waitForStudentMerges(profileId: string): Promise<void> {
   while (queues.has(profileId)) await queues.get(profileId);
