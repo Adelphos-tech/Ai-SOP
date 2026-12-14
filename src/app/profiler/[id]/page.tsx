@@ -742,6 +742,9 @@ export default function ProfilerDetailPage() {
           <p className="text-xs text-dvivid-text-muted">
             These questions go to the student via the shareable link. Their answers appear under each question once submitted.
           </p>
+          <p className="text-[11px] text-dvivid-text-secondary">
+            {questions.filter((q: any) => q.required).length} of {questions.length} marked required for a strong SOP — adjust anytime before sending
+          </p>
           {questions.map((q: any, i: number) => (
             <div key={q.id} className="flex items-start gap-2 bg-white border border-dvivid-border rounded-card p-3.5">
               <div className="flex flex-col gap-0.5 pt-0.5">
@@ -763,6 +766,7 @@ export default function ProfilerDetailPage() {
                       onChange={e => setP(r => { const q2 = [...r.questions]; q2[i] = { ...q2[i], required: e.target.checked }; r.questions = q2; return r; })} />
                     Required
                   </label>
+                  {q.required && <span className="px-1.5 py-0.5 rounded bg-dvivid-primary-light text-dvivid-primary font-medium">Required for SOP</span>}
                 </div>
                 {answersByQid.has(q.id) && (
                   <div className="mt-1.5 border-l-2 border-dvivid-primary/40 bg-dvivid-primary-light/20 rounded-r px-3 py-2">

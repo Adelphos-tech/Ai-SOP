@@ -21,8 +21,7 @@ import {
 } from "../src/lib/profiler/ielts-calibration";
 import {
   analyzeSingleFile, analyzeFiles, synthesizeProfile, redactSensitiveIds,
-  fileKind, magicKind, STAGE_A_SCHEMA, STAGE_B_SCHEMA, type FileResult,
-} from "../src/lib/profiler/document-analysis";
+  fileKind, magicKind, STAGE_A_SCHEMA, STAGE_B_SCHEMA, type FileResult, applySmartRequiredDefaults} from "../src/lib/profiler/document-analysis";
 import { createProfilerProfile, getProfilerProfile, listProfilerProfiles } from "../src/lib/profiler/profiler-store";
 import { validateProfilerFiles } from "../src/lib/profiler/file-validation";
 import { getOpenAIClient } from "../src/lib/ai/openai-client";
@@ -216,6 +215,54 @@ async function main() {
     assert.match(m.sourceSummary, /Manual override.*Strong Academic/);
   });
 
+  /* ---------- required-question smart defaults ---------- */
+  await check("applySmartRequiredDefaults marks core pillars, leaves secondary questions optional", () => {
+    const qs = [
+      { prompt: "What drew you to this field?", category: "Motivation", required: false },
+      { prompt: "Why this university and program?", category: "Program Fit", required: false },
+      { prompt: "What are your short-term and long-term career goals?", category: "Goals", required: false },
+      { prompt: "Explain the two-year gap between your jobs.", category: "Gap Explanation", required: false },
+      { prompt: "Why did you switch from mechanical to data science?", category: "Field Switch", required: false },
+      { prompt: "How will you address your low CGPA in semesters 3–4?", category: "Academic Risk", required: false },
+      { prompt: "Describe your role in the e-commerce project.", category: "Project Depth", required: false },
+      { prompt: "Share your GitHub or portfolio link.", category: "Links", required: false },
+      { prompt: "A custom counselor question.", category: "Custom", required: true },
+    ];
+    const out = applySmartRequiredDefaults(qs);
+    assert.deepEqual(out.map(q => q.required), [true, true, true, true, true, true, false, false, true]);
+    assert.equal(qs[0].required, false, "input array not mutated");
+  });
+
+  await check("analyze end-to-end: model under-marks → core pillars still required in saved profile", async () => {
+    process.env.OPENAI_API_KEY = "test-key";
+    const client: any = getOpenAIClient();
+    let call = 0;
+    client.responses = { create: async () => {
+      call++;
+      if (call === 1) return { status: "completed", output: [], output_text: extraction(), usage: {} };
+      return { status: "completed", output: [], output_text: JSON.stringify({
+        candidateProfile: { name: "Under-Marked Candidate", education: [], workExperience: [], projects: [], testScores: [], certifications: [], achievements: [] },
+        conflicts: [], profileBrief: { executiveSummary: "s", strengths: [], gapsAndRisks: [], recommendedSopAngle: { openingHook: "h", narrativeArc: "a", careerGoals: "g" } },
+        suggestedQuestions: [
+          { prompt: "Why did you choose this program and university?", helperText: null, category: "Program Fit", required: false },
+          { prompt: "What are your long-term career goals?", helperText: null, category: "Goals", required: false },
+          { prompt: "Tell us more about your internship project.", helperText: null, category: "Project Depth", required: false },
+          { prompt: "Explain your 1-year study gap.", helperText: null, category: "Gap Explanation", required: false },
+        ],
+      }), usage: {} };
+    } };
+    const form = new FormData();
+    form.append("files", new File(["transcript"], "a.txt", { type: "text/plain" }));
+    const res = await analyze(req("/api/profiler/analyze", authed({ method: "POST", body: form })));
+    assert.equal(res.status, 201);
+    const { profile } = await res.json();
+    const flagged = Object.fromEntries(profile.questions.map((q: any) => [q.category, q.required]));
+    assert.equal(flagged["Program Fit"], true, "Program Fit auto-required despite model false");
+    assert.equal(flagged["Goals"], true, "Goals auto-required");
+    assert.equal(flagged["Gap Explanation"], true, "Gap auto-required");
+    assert.equal(flagged["Project Depth"], false, "secondary question stays optional");
+    await deleteProfile(req(`/api/profiler/profiles/${profile.id}`, authed()), params(profile.id));
+  });
   /* ---------- file kind / magic ---------- */
   await check("corrupt file (extension/content mismatch) → warning, not crash", async () => {
     const r = await analyzeSingleFile({

@@ -169,13 +169,15 @@ async function main() {
   });
 
   /* ---------- public POST ---------- */
-  await check("public POST: required answers enforced (422), then persists answers + SUBMITTED", async () => {
-    // Missing the required q1 → 422 with the missing id
+  await check("public POST: required answers enforced (400), then persists answers + SUBMITTED", async () => {
+    // Missing the required q1 → 400 naming the missing question
     const bad = await submitIntake(req(`/api/public/intake/${link.token}`, jsonBody({
       answers: [{ questionId: "q2", prompt: "Long-term goals?", answer: "Product leadership." }],
     })), tokp(link.token));
-    assert.equal(bad.status, 422);
-    assert.deepEqual((await bad.json()).missing, ["q1"]);
+    assert.equal(bad.status, 400);
+    const badBody = await bad.json();
+    assert.deepEqual(badBody.missing, ["q1"]);
+    assert.match(badBody.error, /Why this program/);
 
     const ok = await submitIntake(req(`/api/public/intake/${link.token}`, jsonBody({
       answers: [
@@ -200,6 +202,30 @@ async function main() {
     assert.equal(rv.status, 410);
     const ex = await submitIntake(req("/api/public/intake/expired-tok", jsonBody({ answers: [] })), tokp("expired-tok"));
     assert.equal(ex.status, 410);
+  });
+
+  await check("counselor PATCH can freely toggle any question's required flag", async () => {
+    const p = await baseProfile();
+    const res = await patchProfile(req(`/api/profiler/profiles/${p.id}`, authed(jsonBody({
+      questions: [
+        { id: "q1", prompt: "Why this program?", helperText: null, category: "Program Fit", source: "ai", required: false },
+        { id: "q2", prompt: "Long-term goals?", helperText: null, category: "Goals", source: "ai", required: true },
+      ],
+    }, "PATCH"))), idp(p.id));
+    assert.equal(res.status, 200);
+    const saved = await getProfilerProfile(p.id);
+    const flags = Object.fromEntries(saved!.questions.map((q: any) => [q.id, q.required]));
+    assert.deepEqual(flags, { q1: false, q2: true }, "counselor edits bypass the smart-default safeguard");
+    // and the student submit now blocks on q2 instead of q1
+    await updateProfilerIntake(p.id, { intakeToken: "toggle-tok", intakeExpiresAt: new Date(now + 86400000), status: "AWAITING_STUDENT" });
+    const bad = await submitIntake(req("/api/public/intake/toggle-tok", jsonBody({
+      answers: [{ questionId: "q2", prompt: "Long-term goals?", answer: "  " }],
+    })), tokp("toggle-tok"));
+    assert.equal(bad.status, 400, "whitespace-only answer still counts as missing");
+    const ok = await submitIntake(req("/api/public/intake/toggle-tok", jsonBody({
+      answers: [{ questionId: "q2", prompt: "Long-term goals?", answer: "Product leadership." }],
+    })), tokp("toggle-tok"));
+    assert.equal(ok.status, 200, "optional q1 left blank does not block");
   });
 
   /* ---------- REOPEN / REVOKE ---------- */

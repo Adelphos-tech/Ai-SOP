@@ -13,8 +13,7 @@ import { getOpenAIClient } from "@/lib/ai/openai-client";
 import { emitEvent } from "@/lib/observability/events";
 import {
   analyzeFiles, synthesizeProfile, profilerModel, profilerExtractModel, fileKind, STAGE_A_BUDGET_MS,
-  type AnalyzeProgressEvent, type FileResult,
-} from "@/lib/profiler/document-analysis";
+  type AnalyzeProgressEvent, type FileResult, applySmartRequiredDefaults } from "@/lib/profiler/document-analysis";
 import { computeEnglishCalibration, type EnglishSubScores } from "@/lib/profiler/ielts-calibration";
 import { normalizeOfficialDomain } from "@/lib/profiler/university-guidelines";
 import { createProfilerProfile, type ProfilerRecord, type SuggestedQuestion } from "@/lib/profiler/profiler-store";
@@ -131,6 +130,9 @@ async function runAnalysis(input: AnalysisInput): Promise<AnalysisOutcome> {
     if (questions.some((q) => q.category === d.category)) continue;
     questions.push({ id: randomUUID(), ...d, source: "default" });
   }
+  // Deterministic safeguard — core SOP pillars are always required even if
+  // the model under-marked them. Runs only here on fresh synthesis.
+  const finalQuestions = applySmartRequiredDefaults(questions);
 
   const record = await createProfilerProfile({
     createdByConsultantId: consultantId,
@@ -144,7 +146,7 @@ async function runAnalysis(input: AnalysisInput): Promise<AnalysisOutcome> {
     },
     brief: stageB.synthesis.profileBrief,
     englishCalibration,
-    questions,
+    questions: finalQuestions,
   });
 
   emitEvent("profiler_analyze_complete", {

@@ -294,7 +294,8 @@ For every resolved disagreement add a conflicts[] entry {field, chosenValue, cho
 
 - Never fabricate missing totals across partial semester marksheets — list the semesters present and flag that the cumulative CGPA is missing.
 - profileBrief: honest executiveSummary; strengths[] cards; gapsAndRisks[] each with practical mitigation advice; recommendedSopAngle {openingHook, narrativeArc, careerGoals}.
-- suggestedQuestions: between 4 and 7 short, student-friendly questions. Combine core SOP prompts (motivation for the field, why this program/university, short & long-term goals) with targeted questions triggered by specific findings (e.g. a timeline gap, their personal role in a standout project, a field switch). Category should describe the intent (Motivation, Goals, Gap Explanation, Project Depth, etc.).`;
+- suggestedQuestions: between 4 and 7 short, student-friendly questions. Combine core SOP prompts (motivation for the field, why this program/university, short & long-term goals) with targeted questions triggered by specific findings (e.g. a timeline gap, their personal role in a standout project, a field switch). Category should describe the intent (Motivation, Goals, Gap Explanation, Project Depth, etc.).
+- For every suggestedQuestions item set "required": true ONLY when the question is essential to a strong, admissions-ready SOP (typically 3–5 of the 4–7): always required are Motivation (why this field), Program Fit (why this program/university), Goals (short- and long-term career goals), and any critical Gap Explanation, Field Switch or Academic Risk question triggered by the documents. Set required: false for secondary/supporting questions (extra project deep-dives beyond the primary project, optional links/repos, nice-to-have background) so students are not overwhelmed.`;
 
 const STAGE_B_MERGE_SYSTEM = `You are merging NEW documents into an EXISTING admissions candidate profile.
 
@@ -311,7 +312,8 @@ Rules:
 - Never fabricate missing totals across partial semester marksheets — list the semesters present and flag that the cumulative CGPA is missing.
 - Preserve correct existing facts; only change values the new documents contradict or improve.
 - profileBrief: fully refreshed executiveSummary; strengths[] cards; gapsAndRisks[] each with practical mitigation advice (drop resolved gaps); recommendedSopAngle {openingHook, narrativeArc, careerGoals}.
-- suggestedQuestions: ONLY NEW questions triggered by findings in the NEW documents (newly discovered gaps, credentials to explain, new roles/projects to deepen). Do NOT restate existing questions — return an empty array if the new docs raise nothing new. Category should describe the intent (Motivation, Goals, Gap Explanation, Project Depth, etc.).`;
+- suggestedQuestions: ONLY NEW questions triggered by findings in the NEW documents (newly discovered gaps, credentials to explain, new roles/projects to deepen). Do NOT restate existing questions — return an empty array if the new docs raise nothing new. Category should describe the intent (Motivation, Goals, Gap Explanation, Project Depth, etc.).
+- Set "required": true ONLY if the new documents exposed a newly discovered critical gap, conflict or field switch that must be explained in the SOP; otherwise mark the follow-up required: false.`;
 
 // ---------- OpenAI call ----------
 
@@ -588,4 +590,36 @@ export async function synthesizeMerge(opts: {
     timeoutMs: STAGE_B_TIMEOUT_MS,
   });
   return { synthesis: res.data, refusal: res.refusal, usage: res.usage };
+}
+
+// ---------- required-question safeguard ----------
+
+/**
+ * Core-SOP intents that must always be required — matched against a
+ * question's category + prompt. Applied only to freshly generated questions
+ * during initial synthesis (never re-applied to counselor edits later).
+ */
+const REQUIRED_QUESTION_RES = [
+  /\bmotivat/i, /why (this|the|your chosen) (field|subject|area)/i,
+  /interest(ed|ing)? (in|to|for) (this|the) (field|subject|area)/i, /passion for/i,
+  /why (this|the|our|that|these) (program|university|college|degree|course)/i,
+  /(program|university|college) fit/i,
+  /\b(short|long)[-\s]?term\b/i, /career goal/i, /\bgoals?\b/i,
+  /future plan/i, /aspiration/i, /where do you see (yourself|your career)/i,
+  /\bgap(s)?\b/i, /backlog/i, /field switch/i, /career (switch|pivot|change)/i,
+  /switch(ed|ing)? (your )?(field|career|domain)/i,
+  /low (grades?|cgpa|gpa|scores?|marks)/i, /academic (risk|decline|struggle|gap)/i,
+];
+
+/**
+ * Guarantee the core SOP pillars are required even when the model under-marks
+ * (e.g. returns required: false for everything). Only ever upgrades
+ * required false → true; it never un-marks a question.
+ */
+export function applySmartRequiredDefaults<T extends { prompt: string; category?: string | null; required: boolean }>(questions: T[]): T[] {
+  return questions.map((q) => {
+    if (q.required) return q;
+    const hay = `${q.category ?? ""} ${q.prompt}`;
+    return REQUIRED_QUESTION_RES.some((re) => re.test(hay)) ? { ...q, required: true } : q;
+  });
 }

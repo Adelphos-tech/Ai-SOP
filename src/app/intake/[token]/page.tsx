@@ -104,6 +104,9 @@ export default function IntakePage() {
     setError("");
     if (requiredMissing.length) {
       setError(`Please answer ${requiredMissing.length} required question${requiredMissing.length === 1 ? "" : "s"} before submitting.`);
+      const first = requiredMissing[0];
+      document.getElementById(`qwrap-${first.id}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
+      setTimeout(() => document.getElementById(`q-${first.id}`)?.focus(), 400);
       return;
     }
     setSubmitting(true);
@@ -200,7 +203,9 @@ export default function IntakePage() {
                   </p>
                   <div className="mt-5 space-y-5">
                     {dto.questions.map((q, i) => (
-                      <div key={q.id}>
+                      <div key={q.id} id={`qwrap-${q.id}`}
+                        className={q.required && error && !(answers[q.id] ?? "").trim()
+                          ? "rounded-card ring-2 ring-dvivid-error/50 p-2 -m-2" : undefined}>
                         <div className="flex items-start justify-between gap-2 mb-1.5">
                           <label htmlFor={`q-${q.id}`} className="text-sm font-medium text-dvivid-text-primary">
                             {i + 1}. {q.prompt}

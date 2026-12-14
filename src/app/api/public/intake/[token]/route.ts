@@ -117,11 +117,16 @@ export async function POST(request: NextRequest, { params }: Params) {
       const text = String(a.answer ?? "").trim().slice(0, MAX_ANSWER_CHARS);
       clean.push({ questionId: q.id, prompt: q.prompt, answer: text });
     }
+    const missingQs: any[] = [];
     for (const q of questions) {
-      if (q.required && !clean.find(c => c.questionId === q.id && c.answer)) missing.push(q.id);
+      if (q.required && !clean.find(c => c.questionId === q.id && c.answer)) { missing.push(q.id); missingQs.push(q); }
     }
     if (missing.length) {
-      return jsonNoStore({ error: "Please answer all required questions before submitting.", code: "REQUIRED_MISSING", missing }, { status: 422 });
+      const prompts = missingQs.map(q => `“${String(q.prompt).slice(0, 120)}”`).join(", ");
+      return jsonNoStore({
+        error: `Please answer the required question${missing.length === 1 ? "" : "s"} before submitting: ${prompts}.`,
+        code: "REQUIRED_MISSING", missing,
+      }, { status: 400 });
     }
 
     const submittedAt = new Date();
