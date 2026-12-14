@@ -55,12 +55,18 @@ const ICONS = {
       <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.8} d="M9.75 12a2.25 2.25 0 104.5 0 2.25 2.25 0 00-4.5 0zM12 3.75c-4.14 0-7.5 3.13-8.4 7.11l-.35 1.39c-.14.56.46 1 1 .8l1.54-.58a7.5 7.5 0 0010.08-1.02M12 20.25c4.14 0 7.5-3.13 8.4-7.11l.35-1.39c.14-.56-.46-1-1-.8l-1.54.58a7.5 7.5 0 00-10.08 1.02" />
     </svg>
   ),
+  universities: (
+    <svg className="w-[18px] h-[18px]" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.8} d="M12 4.5l9 4.5-9 4.5-9-4.5 9-4.5zM6.5 11.5V16c0 1.5 2.5 3 5.5 3s5.5-1.5 5.5-3v-4.5M21 9.5V15" />
+    </svg>
+  ),
 };
 
 const NAV_ITEMS: NavItem[] = [
   { href: "/students", label: "Students", icon: ICONS.students },
   { href: "/applications", label: "Applications", icon: ICONS.applications },
   { href: "/profiler", label: "Smart Profiler", icon: ICONS.profiler },
+  { href: "/universities", label: "Universities", icon: ICONS.universities },
   { href: "/requirements-library", label: "Requirements", icon: ICONS.requirements },
   { href: "/humanizer", label: "Humanizer & AI Check", icon: ICONS.humanizer },
 ];

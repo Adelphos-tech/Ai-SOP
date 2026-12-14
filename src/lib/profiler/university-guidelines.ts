@@ -347,6 +347,36 @@ export function hasConcreteRules(g: UniversityGuidelines): boolean {
     || g.requiredTopics.length || g.formattingRules.length || g.explicitDonts.length);
 }
 
+/** domain_key for a counselor-entered university: verified domain or a manual: slug. */
+export function domainKeyForInput(canonicalName: string, officialDomain: string | null): string {
+  return officialDomain ?? `manual:${slugify(canonicalName)}`;
+}
+
+export interface UniversityManagementDto extends GuidelineDto {
+  /** "cached" = fetched via the official-domain search; "custom" = counselor-entered. */
+  source: "cached" | "custom";
+  /** Short plain-English chips, e.g. "500–800 words", "3 required topics". */
+  highlights: string[];
+  createdAt: string;
+}
+
+export function universityManagementDto(r: GuidelineRecord): UniversityManagementDto {
+  const g = normalizeGuidelines(r.guidelines);
+  const highlights: string[] = [];
+  if (g.wordLimitMin && g.wordLimitMax) highlights.push(`${g.wordLimitMin}–${g.wordLimitMax} words`);
+  else if (g.wordLimitMax) highlights.push(`Up to ${g.wordLimitMax} words`);
+  else if (g.wordLimitMin) highlights.push(`At least ${g.wordLimitMin} words`);
+  if (g.pageLimit) highlights.push(`Max ${g.pageLimit} page${g.pageLimit === 1 ? "" : "s"}`);
+  if (g.requiredTopics.length) highlights.push(`${g.requiredTopics.length} required topic${g.requiredTopics.length === 1 ? "" : "s"}`);
+  if (g.formattingRules.length) highlights.push(`${g.formattingRules.length} formatting rule${g.formattingRules.length === 1 ? "" : "s"}`);
+  return {
+    ...guidelineDto(r),
+    source: r.searchModel ? "cached" : "custom",
+    highlights,
+    createdAt: r.createdAt,
+  };
+}
+
 export function guidelineDto(r: GuidelineRecord): GuidelineDto {
   return {
     id: r.id,
@@ -392,17 +422,39 @@ export async function getGuidelineById(id: string): Promise<GuidelineRecord | nu
   return row ? rowToRecord(row) : null;
 }
 
-export async function listGuidelines(q?: string): Promise<GuidelineRecord[]> {
+export async function listGuidelines(q?: string, country?: string): Promise<GuidelineRecord[]> {
   await ensureGuidelinesTable();
   const pool = getDbPool();
   const like = `%${(q ?? "").trim()}%`;
+  const countryKey = (country ?? "").trim();
   const [rows] = await pool.execute(
     `SELECT * FROM profiler_university_guidelines
-      WHERE (? = '%%' OR canonical_name LIKE ? OR official_domain LIKE ?)
+      WHERE (? = '%%' OR canonical_name LIKE ? OR official_domain LIKE ? OR country LIKE ?)
+        AND (? = '' OR LOWER(country) = LOWER(?))
       ORDER BY updated_at DESC LIMIT 500`,
-    [like, like, like],
+    [like, like, like, like, countryKey, countryKey],
   );
   return (rows as any[]).map(rowToRecord);
+}
+
+/** Distinct countries across the cache — powers the country filter dropdown. */
+export async function listGuidelineCountries(): Promise<string[]> {
+  await ensureGuidelinesTable();
+  const pool = getDbPool();
+  const [rows] = await pool.execute(
+    `SELECT DISTINCT country FROM profiler_university_guidelines
+      WHERE country IS NOT NULL AND country != '' ORDER BY country`,
+  );
+  return (rows as any[]).map((r) => String(r.country)).filter(Boolean);
+}
+
+export async function deleteGuideline(id: string): Promise<boolean> {
+  await ensureGuidelinesTable();
+  const pool = getDbPool();
+  const [result] = await pool.execute(
+    `DELETE FROM profiler_university_guidelines WHERE id = ?`, [id],
+  );
+  return (result as any).affectedRows === 1;
 }
 
 /** Cache-first list for the combobox — matches name or domain. */
@@ -481,6 +533,9 @@ export async function upsertGuideline(input: {
 export async function updateGuideline(id: string, patch: {
   canonicalName?: string;
   country?: string | null;
+  officialDomain?: string | null;
+  /** Internal — keep domain_key in step when officialDomain changes. */
+  domainKey?: string;
   lookupStatus?: LookupStatus;
   guidelines?: any;
   sourceUrls?: SourceUrl[];
@@ -491,6 +546,8 @@ export async function updateGuideline(id: string, patch: {
   const params: any[] = [];
   if (patch.canonicalName !== undefined) { cols.push("canonical_name = ?"); params.push(patch.canonicalName); }
   if (patch.country !== undefined) { cols.push("country = ?"); params.push(patch.country); }
+  if (patch.officialDomain !== undefined) { cols.push("official_domain = ?"); params.push(patch.officialDomain); }
+  if (patch.domainKey !== undefined) { cols.push("domain_key = ?"); params.push(patch.domainKey); }
   if (patch.lookupStatus !== undefined) { cols.push("lookup_status = ?"); params.push(patch.lookupStatus); }
   if (patch.guidelines !== undefined) { cols.push("guidelines_json = ?"); params.push(JSON.stringify(sanitizeGuidelineProse(patch.guidelines))); }
   if (patch.sourceUrls !== undefined) { cols.push("source_urls_json = ?"); params.push(JSON.stringify(curateSourceUrls({ primary: patch.sourceUrls }, null))); }

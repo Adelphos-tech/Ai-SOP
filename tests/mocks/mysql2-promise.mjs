@@ -265,15 +265,30 @@ async function exec(sql, params = []) {
   }
   if (/^SELECT \* FROM profiler_university_guidelines/.test(s) && /LIKE \?/.test(s)) {
     const needle = String(params[1] ?? "%%").replace(/%/g, "").toLowerCase();
-    const limit = params[params.length - 1];
+    // listGuidelines passes 4 LIKE params + 2 country params; searchCachedGuidelines
+    // passes 3 LIKE params + a numeric LIMIT as the last param.
+    const countryF = params.length >= 6 ? params[4] : null;
+    const limit = typeof params[params.length - 1] === "number" ? params[params.length - 1] : 200;
     const rows = Object.values(store.univGuidelines)
       .filter(r => params[0] === "%%" || !needle
         || String(r.canonical_name ?? "").toLowerCase().includes(needle)
-        || String(r.official_domain ?? "").toLowerCase().includes(needle))
+        || String(r.official_domain ?? "").toLowerCase().includes(needle)
+        || String(r.country ?? "").toLowerCase().includes(needle))
+      .filter(r => !countryF || String(r.country ?? "").toLowerCase() === String(countryF).toLowerCase())
       .sort((a, b) => new Date(b.updated_at) - new Date(a.updated_at))
-      .slice(0, typeof limit === "number" ? limit : 200)
+      .slice(0, limit)
       .map(r => ({ ...r }));
     return [rows];
+  }
+  if (/^SELECT DISTINCT country FROM profiler_university_guidelines/.test(s)) {
+    const countries = [...new Set(Object.values(store.univGuidelines)
+      .map(r => r.country).filter(c => c != null && c !== ""))].sort();
+    return [countries.map(c => ({ country: c }))];
+  }
+  if (/^DELETE FROM profiler_university_guidelines WHERE id = \?$/.test(s)) {
+    const existed = !!store.univGuidelines[params[0]];
+    if (existed) delete store.univGuidelines[params[0]];
+    return [{ affectedRows: existed ? 1 : 0 }];
   }
   if (/^UPDATE profiler_university_guidelines SET /.test(s)) {
     const m = s.match(/^UPDATE profiler_university_guidelines SET (.+?) WHERE id = \?$/);
