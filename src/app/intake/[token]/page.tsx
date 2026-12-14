@@ -22,6 +22,15 @@ interface IntakeQuestion {
   draftAnswer: string | null;
 }
 
+interface FollowUpQ {
+  id: string;
+  prompt: string;
+  hint: string | null;
+  category: string | null;
+  required: boolean;
+  draftAnswer: string | null;
+}
+
 interface IntakeDto {
   candidateName: string;
   targetUniversity: string | null;
@@ -30,7 +39,10 @@ interface IntakeDto {
   status: string;
   expiresAt: string | null;
   submittedAt: string | null;
+  /** 1 = initial questions · 2 = AI follow-up clarifications */
+  step?: 1 | 2;
   questions: IntakeQuestion[];
+  followUpQuestions?: FollowUpQ[];
 }
 
 function StateCard({ title, body, tone }: { title: string; body: string; tone: "ok" | "warn" | "err" }) {
@@ -53,6 +65,7 @@ export default function IntakePage() {
   const [submitting, setSubmitting] = useState(false);
   const [submittedAt, setSubmittedAt] = useState<string | null>(null);
   const [error, setError] = useState("");
+  const [skipped, setSkipped] = useState<Record<string, boolean>>({});
 
   const draftKey = `${DRAFT_PREFIX}${token}`;
 
@@ -73,6 +86,7 @@ export default function IntakePage() {
         // Restore: server pre-fill (reopened link) first, local draft overrides.
         const base: Record<string, string> = {};
         for (const q of d.questions) if (q.draftAnswer) base[q.id] = q.draftAnswer;
+        for (const q of d.followUpQuestions ?? []) if (q.draftAnswer) base[q.id] = q.draftAnswer;
         try {
           const saved = JSON.parse(localStorage.getItem(draftKey) ?? "null");
           if (saved && typeof saved === "object") Object.assign(base, saved);
@@ -98,6 +112,44 @@ export default function IntakePage() {
     () => (dto?.questions ?? []).filter(q => q.required && !(answers[q.id] ?? "").trim()),
     [dto, answers],
   );
+
+  const followUpPending = useMemo(
+    () => (dto?.followUpQuestions ?? []).filter(q => !skipped[q.id] && !(answers[q.id] ?? "").trim()),
+    [dto, answers, skipped],
+  );
+
+  const submitRound2 = useCallback(async () => {
+    if (!dto || submitting) return;
+    setError("");
+    if (followUpPending.length) {
+      setError("Add a short answer or tick “Skip — I don't have more details” for each question.");
+      document.getElementById(`qwrap-${followUpPending[0].id}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const res = await fetch(`/api/public/intake/${token}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          answers: (dto.followUpQuestions ?? []).map(q => ({
+            questionId: q.id, answer: skipped[q.id] ? "" : (answers[q.id] ?? ""), skipped: !!skipped[q.id],
+          })),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 409 || res.status === 410) {
+        setDto(d => d ? { ...d, status: res.status === 409 ? "SUBMITTED" : "EXPIRED" } : d);
+        return;
+      }
+      if (!res.ok) throw new Error(data.error || "Could not submit — please try again.");
+      try { localStorage.removeItem(draftKey); } catch { /* non-fatal */ }
+      setSubmittedAt(data.submittedAt ?? new Date().toISOString());
+      setDto(d => d ? { ...d, status: "SUBMITTED" } : d);
+    } catch (e: any) {
+      setError(e?.message ?? "Could not submit — please check your connection and try again.");
+    } finally { setSubmitting(false); }
+  }, [dto, submitting, followUpPending, token, answers, skipped, draftKey]);
 
   const submit = useCallback(async () => {
     if (!dto || submitting) return;
@@ -126,6 +178,12 @@ export default function IntakePage() {
         return;
       }
       if (!res.ok) throw new Error(data.error || "Could not submit — please try again.");
+      if (data.step === 2 && Array.isArray(data.followUpQuestions)) {
+        // Round 1 is saved — move into the quick-clarification step.
+        setDto(d => d ? { ...d, step: 2, followUpQuestions: data.followUpQuestions } : d);
+        window.scrollTo({ top: 0, behavior: "smooth" });
+        return;
+      }
       try { localStorage.removeItem(draftKey); } catch { /* non-fatal */ }
       setSubmittedAt(data.submittedAt ?? new Date().toISOString());
       setDto(d => d ? { ...d, status: "SUBMITTED" } : d);
@@ -135,7 +193,9 @@ export default function IntakePage() {
   }, [dto, submitting, requiredMissing, token, answers, draftKey]);
 
   const first = (dto?.candidateName ?? "").split(" ")[0] || "there";
-  const heading = state === "ready" && dto?.status === "AWAITING_STUDENT"
+  const heading = state === "ready" && dto?.status === "AWAITING_STUDENT" && dto.step === 2
+    ? `Almost done, ${first}! Just ${dto.followUpQuestions?.length ?? 1} quick clarification${(dto.followUpQuestions?.length ?? 1) === 1 ? "" : "s"}`
+    : state === "ready" && dto?.status === "AWAITING_STUDENT"
     ? `Hi ${first}, please answer these questions for your Statement of Purpose`
     : "Student Questionnaire";
 
@@ -191,11 +251,62 @@ export default function IntakePage() {
                   body="Your counselor hasn't opened this questionnaire yet. Try the link again a little later." /></div>
               )}
               {(dto.status === "SUBMITTED" || dto.status === "SOP_READY") && (
-                <div className="mt-5"><StateCard tone="ok" title="Answers received — thank you!"
-                  body="Your answers are with your counselor now and they'll use them to draft your Statement of Purpose. You don't need to do anything else on this page." /></div>
+                <div className="mt-5"><StateCard tone="ok" title="All done! Your counselor can now generate your SOP."
+                  body="Thank you — your answers are with your counselor and they'll use them to draft your Statement of Purpose. You don't need to do anything else on this page." /></div>
               )}
 
-              {dto.status === "AWAITING_STUDENT" && (
+              {dto.status === "AWAITING_STUDENT" && dto.step === 2 && (
+                <>
+                  <p className="mt-2 text-sm text-dvivid-text-secondary">
+                    Your first answers are saved. Adding a bit more detail here will make your SOP much stronger.
+                  </p>
+                  <div className="mt-5 space-y-5">
+                    {(dto.followUpQuestions ?? []).map((q, i) => (
+                      <div key={q.id} id={`qwrap-${q.id}`}
+                        className={error && !skipped[q.id] && !(answers[q.id] ?? "").trim()
+                          ? "rounded-card ring-2 ring-dvivid-error/50 p-2 -m-2" : undefined}>
+                        <div className="flex items-start justify-between gap-2 mb-1.5">
+                          <label htmlFor={`q-${q.id}`} className="text-sm font-medium text-dvivid-text-primary">
+                            {i + 1}. {q.prompt}
+                          </label>
+                          {q.category && <span className="shrink-0 px-2 py-0.5 rounded-full bg-dvivid-surface-alt text-[10px] text-dvivid-text-muted">{q.category}</span>}
+                        </div>
+                        {q.hint && <p className="text-xs text-dvivid-text-muted mb-1.5">{q.hint}</p>}
+                        <textarea
+                          id={`q-${q.id}`}
+                          value={answers[q.id] ?? ""}
+                          onChange={e => setAnswer(q.id, e.target.value)}
+                          rows={4}
+                          maxLength={MAX_CHARS}
+                          disabled={!!skipped[q.id]}
+                          placeholder="Type your answer here…"
+                          className="w-full px-3 py-2.5 border border-dvivid-border rounded-input text-sm focus:outline-none focus:shadow-focus resize-y disabled:opacity-50"
+                        />
+                        <div className="flex justify-between items-center mt-1">
+                          <label className="flex items-center gap-1.5 text-[11px] text-dvivid-text-secondary">
+                            <input type="checkbox" checked={!!skipped[q.id]}
+                              onChange={e => setSkipped(s => ({ ...s, [q.id]: e.target.checked }))} />
+                            Skip — I don&apos;t have more details
+                          </label>
+                          <span className="text-[11px] text-dvivid-text-muted tabular-nums">{(answers[q.id] ?? "").length}/{MAX_CHARS}</span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  {error && <p className="mt-4 text-sm text-dvivid-error" role="alert">{error}</p>}
+
+                  <button
+                    onClick={submitRound2}
+                    disabled={submitting}
+                    className="mt-6 w-full sm:w-auto px-6 py-3 rounded-button bg-dvivid-primary text-white text-sm font-semibold hover:bg-dvivid-primary-dark transition-colors disabled:opacity-60"
+                  >
+                    {submitting ? "Submitting…" : "Finish & Submit"}
+                  </button>
+                </>
+              )}
+
+              {dto.status === "AWAITING_STUDENT" && dto.step !== 2 && (
                 <>
                   <p className="mt-2 text-xs text-dvivid-text-muted">
                     {dto.questions.length} questions · required ones are marked · your typing is saved on this device automatically
@@ -240,6 +351,12 @@ export default function IntakePage() {
                   >
                     {submitting ? "Submitting…" : "Submit Answers"}
                   </button>
+                  {submitting && (
+                    <p className="mt-3 text-xs text-dvivid-text-secondary flex items-center gap-2" role="status">
+                      <span className="inline-block h-3.5 w-3.5 border-2 border-dvivid-primary border-t-transparent rounded-full animate-spin" />
+                      Reviewing your answers to make sure we have everything for a strong SOP…
+                    </p>
+                  )}
                 </>
               )}
 

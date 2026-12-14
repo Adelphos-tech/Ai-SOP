@@ -15,6 +15,7 @@ import { calibrationDisplayBasis, englishTestDisplay, CANONICAL_OVERRIDE_VALUE, 
 import MergeDocumentsPanel from "@/components/profiler/MergeDocumentsPanel";
 import { useVisibilityPolling } from "@/lib/profiler/use-visibility-polling";
 import { UniversityCombobox } from "@/components/profiler/UniversityCombobox";
+import { autopilotStateFor, readAutopilot, GAP_STATUS_LABEL, type AutopilotState } from "@/lib/profiler/autopilot-state";
 
 const TIER_LABEL: Record<string, string> = {
   BAND_5_5_6_0: "Modest–Competent (B1–B2)", BAND_6_5: "Competent (B2+)",
@@ -74,6 +75,73 @@ function EditableCard({ title, subtitle, onRemove, children }: {
         {onRemove && <button type="button" onClick={onRemove} className="text-xs text-dvivid-error hover:underline shrink-0">Remove</button>}
       </div>
       <div className="grid sm:grid-cols-2 gap-2.5">{children}</div>
+    </div>
+  );
+}
+
+// ---------- autopilot action banner ----------
+
+function AutopilotBanner({ state, followUpCount, canShare, linkLive, linkCopied, waCopied, generating, busy,
+  onCreateLink, onCopyLink, onCopyWhatsApp, onGenerate, onOpenSop }: {
+  state: AutopilotState; followUpCount: number; canShare: boolean; linkLive: boolean;
+  linkCopied: boolean; waCopied: boolean; generating: boolean; busy: boolean;
+  onCreateLink: () => void; onCopyLink: () => void; onCopyWhatsApp: () => void;
+  onGenerate: () => void; onOpenSop: () => void;
+}) {
+  if (state === "revoked") return null;
+  const shell = "mb-4 rounded-card border-2 px-4 py-3.5 flex flex-wrap items-center justify-between gap-3";
+  if (state === "draft" || state === "waiting_student") {
+    return (
+      <div className={`${shell} border-amber-300 bg-amber-50`} role="status" data-autopilot="waiting_student">
+        <div>
+          <p className="text-sm font-semibold text-amber-900">Step 1: Send Link to Student</p>
+          <p className="text-xs text-amber-800 mt-0.5">
+            {linkLive
+              ? "The student answers a few questions on their phone — AI follows up automatically if anything is too thin."
+              : canShare ? "Create the student's questionnaire link, then send it on WhatsApp." : "Add at least one question in Questions & Answers first."}
+          </p>
+        </div>
+        <div className="flex flex-wrap gap-2" data-slot="send-controls">
+          {linkLive ? (
+            <>
+              <PrimaryButton onClick={onCopyLink}>{linkCopied ? "Link Copied ✓" : "Copy Student Link"}</PrimaryButton>
+              <SecondaryButton onClick={onCopyWhatsApp}>{waCopied ? "Message Copied ✓" : "Copy WhatsApp Message"}</SecondaryButton>
+            </>
+          ) : (
+            <PrimaryButton onClick={onCreateLink} disabled={!canShare || busy}>{busy ? "Creating…" : "Create Student Link"}</PrimaryButton>
+          )}
+        </div>
+      </div>
+    );
+  }
+  if (state === "awaiting_followup") {
+    return (
+      <div className={`${shell} border-orange-300 bg-orange-50`} role="status" data-autopilot="awaiting_followup">
+        <div>
+          <p className="text-sm font-semibold text-orange-900">Student Finished Step 1 · Answering AI Follow-Ups</p>
+          <p className="text-xs text-orange-800 mt-0.5">
+            AI asked {followUpCount} quick follow-up question{followUpCount === 1 ? "" : "s"} for stronger details. No action needed from you.
+          </p>
+        </div>
+        <SecondaryButton onClick={onCopyLink}>{linkCopied ? "Link Copied ✓" : "Copy Student Link"}</SecondaryButton>
+      </div>
+    );
+  }
+  if (state === "ready_for_sop") {
+    return (
+      <div className={`${shell} border-dvivid-success/60 bg-dvivid-success-light/50`} role="status" data-autopilot="ready_for_sop">
+        <div>
+          <p className="text-sm font-semibold text-dvivid-success">Ready for SOP — All Student Details Collected</p>
+          <p className="text-xs text-dvivid-text-secondary mt-0.5">Every answer and follow-up is saved. Generate the calibrated draft in one click.</p>
+        </div>
+        <PrimaryButton onClick={onGenerate} disabled={generating}>{generating ? "Generating…" : "Generate Calibrated SOP"}</PrimaryButton>
+      </div>
+    );
+  }
+  return (
+    <div className={`${shell} border-dvivid-primary/40 bg-dvivid-primary-light/30`} role="status" data-autopilot="sop_ready">
+      <p className="text-sm font-semibold text-dvivid-primary">SOP Ready — review, edit or export the draft</p>
+      <SecondaryButton onClick={onOpenSop}>Open Calibrated SOP</SecondaryButton>
     </div>
   );
 }
@@ -211,6 +279,11 @@ export default function ProfilerDetailPage() {
         pendingFresh.current = fresh;
         setSubmittedBanner("dirty");
       }
+    } else if (fresh.status === "AWAITING_STUDENT"
+      && JSON.stringify(fresh.profile?.autopilot ?? null) !== JSON.stringify(cur.rec?.profile?.autopilot ?? null)) {
+      // Student finished Round 1 and AI asked follow-ups — sync only the
+      // server-owned autopilot + answers, never the counselor's edits.
+      setRec((r: any) => r ? { ...r, answers: fresh.answers, profile: { ...(r.profile ?? {}), autopilot: fresh.profile?.autopilot } } : r);
     }
   }, { enabled: rec?.status === "AWAITING_STUDENT" });
 
@@ -226,6 +299,7 @@ export default function ProfilerDetailPage() {
       submittedAt: fresh.submittedAt,
       intakeToken: fresh.intakeToken,
       intakeExpiresAt: fresh.intakeExpiresAt,
+      profile: { ...(r.profile ?? {}), autopilot: fresh.profile?.autopilot },
     } : r);
     pendingFresh.current = null;
     setSubmittedBanner(null);
@@ -319,11 +393,20 @@ export default function ProfilerDetailPage() {
   const lifecycle = (action: "REOPEN" | "REVOKE" | "REGENERATE") => callIntake("PATCH", { action });
 
   const shareUrl = rec?.intakeToken ? `${window.location.origin}/intake/${rec.intakeToken}` : null;
-  const whatsappUrl = shareUrl
-    ? `https://wa.me/?text=${encodeURIComponent(
-        `Hi ${rec.candidateName?.split(" ")[0] ?? ""}! This is your D-Vivid counselor. Please answer these short questions for your Statement of Purpose — it takes about 10 minutes and your answers save automatically: ${shareUrl}`,
-      )}`
+  const whatsappMessage = shareUrl
+    ? `Hi ${rec.candidateName?.split(" ")[0] ?? ""}! This is your D-Vivid counselor. Please answer these short questions for your Statement of Purpose — it takes about 10 minutes and your answers save automatically: ${shareUrl}`
     : null;
+  const whatsappUrl = whatsappMessage ? `https://wa.me/?text=${encodeURIComponent(whatsappMessage)}` : null;
+  const [waCopied, setWaCopied] = useState(false);
+  const copyWhatsApp = async () => {
+    if (!whatsappMessage) return;
+    try { await navigator.clipboard.writeText(whatsappMessage); setWaCopied(true); setTimeout(() => setWaCopied(false), 2000); } catch { /* clipboard denied */ }
+  };
+  const autopilot = readAutopilot(rec ?? {});
+  const autopilotState = rec ? autopilotStateFor(rec) : "draft";
+  const followUps = autopilot.followUpQuestions ?? [];
+  const followUpIds = new Set(followUps.map(q => q.id));
+  const gapStatusByTitle = new Map((autopilot.gapStatuses ?? []).map(g => [g.title.trim().toLowerCase(), g]));
   const copyLink = async () => {
     if (!shareUrl) return;
     try { await navigator.clipboard.writeText(shareUrl); setLinkCopied(true); setTimeout(() => setLinkCopied(false), 2000); } catch { /* clipboard denied */ }
@@ -531,6 +614,15 @@ export default function ProfilerDetailPage() {
       </div>
       {notice && <p className={`text-sm mb-3 ${notice === "Saved." ? "text-dvivid-success" : "text-dvivid-error"}`} role="status">{notice}</p>}
 
+      <AutopilotBanner
+        state={autopilotState} followUpCount={followUps.length}
+        canShare={questions.length > 0} linkLive={!!intakeLive}
+        linkCopied={linkCopied} waCopied={waCopied} generating={generating} busy={shareBusy}
+        onCreateLink={() => generateLink(rec.status === "AWAITING_STUDENT")}
+        onCopyLink={copyLink} onCopyWhatsApp={copyWhatsApp}
+        onGenerate={() => { setTab("sop"); generateSopDraft(); }}
+        onOpenSop={() => setTab("sop")} />
+
       {submittedBanner === "clean" && (
         <div className="mb-3 flex items-center justify-between gap-3 rounded-input border border-dvivid-success/40 bg-dvivid-success-light/40 px-3 py-2" role="status">
           <p className="text-sm text-dvivid-success">Student just submitted their questionnaire — view in Student Questions &amp; Answers.</p>
@@ -705,7 +797,14 @@ export default function ProfilerDetailPage() {
             <div className="space-y-2.5">
               {(brief.gapsAndRisks ?? []).map((g: any, i: number) => (
                 <div key={i} className="border border-dvivid-warning/40 bg-dvivid-warning-light/30 rounded-card p-3.5">
-                  <p className="text-sm font-medium text-dvivid-text-primary">{g.title}</p>
+                  <div className="flex items-start justify-between gap-2">
+                    <p className="text-sm font-medium text-dvivid-text-primary">{g.title}</p>
+                    {(() => {
+                      const st = gapStatusByTitle.get(String(g.title ?? "").trim().toLowerCase());
+                      const meta = st ? GAP_STATUS_LABEL[st.status] : null;
+                      return meta ? <span className={`shrink-0 px-2 py-0.5 rounded-full text-[10px] font-medium ${meta.tone}`} title={st?.note ?? undefined}>{meta.label}</span> : null;
+                    })()}
+                  </div>
                   <p className="text-xs text-dvivid-text-secondary mt-1">{g.detail}</p>
                   <p className="text-xs text-dvivid-text-secondary mt-1.5"><b className="text-dvivid-primary">Mitigation:</b> {g.mitigation}</p>
                 </div>
@@ -790,11 +889,36 @@ export default function ProfilerDetailPage() {
             }}>+ Add Custom Question</SecondaryButton>
           </div>
 
+          {followUps.length > 0 && (
+            <div className="border border-orange-200 bg-orange-50/50 rounded-card p-3.5 space-y-2.5">
+              <p className="text-xs font-semibold uppercase tracking-wide text-orange-800">AI Follow-Up Round</p>
+              {followUps.map((q, i) => {
+                const ans = answersByQid.get(q.id);
+                return (
+                  <div key={q.id} className="bg-white border border-dvivid-border rounded-card p-3">
+                    <p className="text-sm text-dvivid-text-primary">{i + 1}. {q.prompt}</p>
+                    {q.targetsGapTitle && <p className="text-[11px] text-dvivid-text-muted mt-0.5">Targets: {q.targetsGapTitle}</p>}
+                    {ans ? (
+                      <div className="mt-1.5 border-l-2 border-dvivid-primary/40 bg-dvivid-primary-light/20 rounded-r px-3 py-2">
+                        <p className="text-[10px] font-semibold uppercase tracking-wide text-dvivid-primary mb-0.5">Student&apos;s answer</p>
+                        <p className="text-sm text-dvivid-text-secondary whitespace-pre-wrap">{ans}</p>
+                      </div>
+                    ) : (
+                      <p className="mt-1 text-[11px] text-dvivid-text-muted">
+                        {autopilotState === "awaiting_followup" ? "Waiting for the student…" : "Skipped — AI will write around it"}
+                      </p>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
           {/* answers whose question was later removed stay visible */}
-          {[...answersByQid.entries()].filter(([qid]) => !questions.some((q: any) => q.id === qid)).length > 0 && (
+          {[...answersByQid.entries()].filter(([qid]) => !followUpIds.has(qid) && !questions.some((q: any) => q.id === qid)).length > 0 && (
             <div className="border border-dvivid-border rounded-card p-3.5 bg-dvivid-surface-alt/50">
               <p className="text-xs font-semibold text-dvivid-text-muted mb-2">Answers to removed questions</p>
-              {[...answersByQid.entries()].filter(([qid]) => !questions.some((q: any) => q.id === qid)).map(([qid, ans]) => (
+              {[...answersByQid.entries()].filter(([qid]) => !followUpIds.has(qid) && !questions.some((q: any) => q.id === qid)).map(([qid, ans]) => (
                 <p key={qid} className="text-sm text-dvivid-text-secondary whitespace-pre-wrap mb-2">{ans}</p>
               ))}
             </div>

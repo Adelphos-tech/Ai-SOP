@@ -7,6 +7,7 @@
 
 import { randomUUID } from "crypto";
 import { recalibrateIfAuto } from "./ielts-calibration";
+import { autopilotStateFor, type AutopilotState } from "./autopilot-state";
 import { getDbPool } from "../application/db";
 import type { EnglishCalibration } from "./ielts-calibration";
 
@@ -148,6 +149,7 @@ export interface ProfilerListItem {
   targetProgram: string | null;
   status: ProfilerStatus;
   ieltsTier: string | null;
+  autopilotState: AutopilotState;
   questionCount: number;
   updatedAt: string;
 }
@@ -158,7 +160,8 @@ export async function listProfilerProfiles(search?: string): Promise<ProfilerLis
   const like = `%${(search ?? "").trim()}%`;
   const [rows] = await pool.execute(
     `SELECT id, candidate_name, target_program, status,
-            english_calibration_json, questions_json, updated_at
+            english_calibration_json, questions_json, updated_at,
+            JSON_UNQUOTE(JSON_EXTRACT(profile_json, '$.autopilot.autopilotState')) AS autopilot_state
        FROM profiler_profiles
       WHERE (? = '%%' OR candidate_name LIKE ?)
       ORDER BY updated_at DESC
@@ -174,6 +177,10 @@ export async function listProfilerProfiles(search?: string): Promise<ProfilerLis
       targetProgram: r.target_program ?? null,
       status: r.status,
       ieltsTier: recalibrateIfAuto(cal)?.tier ?? null,
+      autopilotState: autopilotStateFor({
+        status: r.status,
+        profile: { autopilot: { autopilotState: r.autopilot_state ?? (r.profile_json ? parseJson(r.profile_json)?.autopilot?.autopilotState : undefined) } },
+      }),
       questionCount: Array.isArray(qs) ? qs.length : 0,
       updatedAt: r.updated_at instanceof Date ? r.updated_at.toISOString() : String(r.updated_at),
     };

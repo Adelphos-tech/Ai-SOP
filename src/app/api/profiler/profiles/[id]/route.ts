@@ -58,7 +58,11 @@ export async function PATCH(request: NextRequest, { params }: Params) {
     if (body.targetUniversity !== undefined) patch.targetUniversity = body.targetUniversity || null;
     if (body.targetProgram !== undefined) patch.targetProgram = body.targetProgram || null;
     if (body.degreeLevel !== undefined) patch.degreeLevel = body.degreeLevel || null;
-    if (body.profile !== undefined && typeof body.profile === "object") patch.profile = body.profile;
+    if (body.profile !== undefined && typeof body.profile === "object") {
+      // autopilot is server-owned (student intake loop) — never overwritten by counselor saves.
+      const { autopilot: _ignored, ...rest } = body.profile ?? {};
+      patch.profile = existing.profile?.autopilot ? { ...rest, autopilot: existing.profile.autopilot } : rest;
+    }
     // Selected official domain rides inside profile_json — no migration needed.
     if (body.targetUniversityDomain !== undefined) {
       patch.profile = {

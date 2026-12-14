@@ -151,6 +151,7 @@ async function runMerge(input: MergeInput): Promise<MergeOutcome> {
       ...(Array.isArray(existing.profile?.fileResults) ? existing.profile.fileResults : []),
       ...appendedNew,
     ],
+    ...(existing.profile?.autopilot ? { autopilot: existing.profile.autopilot } : {}),
   };
 
   // ---- Questions are NEVER overwritten — only NEW, non-duplicate

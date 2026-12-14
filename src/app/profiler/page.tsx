@@ -5,6 +5,7 @@
 // list saved candidate profiles.
 // ============================================================
 
+import { AUTOPILOT_PILL, type AutopilotState } from "@/lib/profiler/autopilot-state";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
@@ -24,6 +25,7 @@ interface ProfileRow {
   targetProgram: string | null;
   status: string;
   ieltsTier: string | null;
+  autopilotState?: AutopilotState;
   questionCount: number;
   updatedAt: string;
 }
@@ -459,7 +461,11 @@ export default function ProfilerPage() {
                   <td className="px-4 py-3 text-dvivid-text-secondary">{p.targetProgram ?? "—"}</td>
                   <td className="px-4 py-3"><TierBadge tier={p.ieltsTier} /></td>
                   <td className="px-4 py-3 text-dvivid-text-secondary">{p.questionCount}</td>
-                  <td className="px-4 py-3"><StatusBadgePill status={p.status} /></td>
+                  <td className="px-4 py-3">
+                    {p.autopilotState && AUTOPILOT_PILL[p.autopilotState]
+                      ? <span className={`inline-flex px-2 py-0.5 rounded-full text-[11px] font-medium ${AUTOPILOT_PILL[p.autopilotState]!.tone}`}>{AUTOPILOT_PILL[p.autopilotState]!.label}</span>
+                      : <StatusBadgePill status={p.status} />}
+                  </td>
                   <td className="px-4 py-3 text-xs text-dvivid-text-muted">{new Date(p.updatedAt).toLocaleDateString()}</td>
                   <td className="px-4 py-3 text-right">
                     <SecondaryButton onClick={() => router.push(`/profiler/${p.id}`)}>Open</SecondaryButton>
