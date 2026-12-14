@@ -7,7 +7,7 @@
 
 import { randomUUID } from "crypto";
 import { recalibrateIfAuto } from "./ielts-calibration";
-import { autopilotStateFor, type AutopilotState } from "./autopilot-state";
+import { autopilotStateFor, readAutopilot, type AutopilotState } from "./autopilot-state";
 import { getDbPool } from "../application/db";
 import type { EnglishCalibration } from "./ielts-calibration";
 
@@ -39,6 +39,45 @@ CREATE TABLE IF NOT EXISTS profiler_profiles (
   INDEX idx_profiler_name (candidate_name)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 `;
+
+/**
+ * The analysis queue registers its liveness check here (profiler-store can't
+ * import initial-analysis — circular). Until registration, assume nothing is
+ * running so stale reads still settle correctly.
+ */
+let isAnalysisRunning: (profileId: string) => boolean = () => false;
+export function registerAnalysisRunningGuard(fn: (profileId: string) => boolean): void {
+  isAnalysisRunning = fn;
+}
+
+/**
+ * If a profile is parked in "analyzing_uploads" but no analysis job is alive
+ * in this process and the row is older than the queue window, the server must
+ * have restarted mid-run — demote it to "analysis_failed" once so the counselor
+ * sees the Retry path instead of an "Analyzing Docs" pill that never resolves.
+ */
+const STALE_ANALYZING_MS = 90_000;
+export async function settleStuckAnalysis(rec: ProfilerRecord): Promise<ProfilerRecord> {
+  if (autopilotStateFor(rec) !== "analyzing_uploads") return rec;
+  if (isAnalysisRunning(rec.id)) return rec;
+  const updated = Date.parse(rec.updatedAt);
+  if (Number.isFinite(updated) && Date.now() - updated < STALE_ANALYZING_MS) return rec;
+  const ap = readAutopilot(rec);
+  const profile = {
+    ...(rec.profile ?? {}),
+    autopilot: {
+      ...ap,
+      autopilotState: "analysis_failed",
+      initialUpload: {
+        ...(ap.initialUpload ?? { status: "awaiting" }),
+        status: "failed",
+        error: "The server restarted while analyzing — press Retry Analysis, or upload the documents yourself.",
+      },
+    },
+  };
+  try { await updateProfilerProfile(rec.id, { profile }); } catch { /* keep serving the in-memory demotion */ }
+  return { ...rec, profile };
+}
 
 let _ensured: Promise<void> | null = null;
 export function ensureProfilerTable(): Promise<void> {
@@ -168,7 +207,7 @@ export async function listProfilerProfiles(search?: string): Promise<ProfilerLis
       LIMIT 200`,
     [like, like],
   );
-  return (rows as any[]).map((r) => {
+  const items = (rows as any[]).map((r) => {
     const cal = parseJson(r.english_calibration_json) as EnglishCalibration | null;
     const qs = parseJson(r.questions_json) as SuggestedQuestion[] | null;
     return {
@@ -185,6 +224,12 @@ export async function listProfilerProfiles(search?: string): Promise<ProfilerLis
       updatedAt: r.updated_at instanceof Date ? r.updated_at.toISOString() : String(r.updated_at),
     };
   });
+  await Promise.all(items.map(async (item) => {
+    if (item.autopilotState !== "analyzing_uploads") return;
+    const settled = await getProfilerProfile(item.id);
+    if (settled) item.autopilotState = autopilotStateFor(settled);
+  }));
+  return items;
 }
 
 export async function getProfilerProfile(id: string): Promise<ProfilerRecord | null> {
@@ -195,7 +240,7 @@ export async function getProfilerProfile(id: string): Promise<ProfilerRecord | n
     [id],
   );
   const row = (rows as any[])[0];
-  return row ? rowToRecord(row) : null;
+  return row ? settleStuckAnalysis(rowToRecord(row)) : null;
 }
 
 export async function updateProfilerProfile(

@@ -11,7 +11,7 @@ import { jsonNoStore, requireUser } from "@/lib/auth/rbac";
 import { getProfilerProfile } from "@/lib/profiler/profiler-store";
 import { getOpenAIClient } from "@/lib/ai/openai-client";
 import { autopilotStateFor, readAutopilot } from "@/lib/profiler/autopilot-state";
-import { retryInitialAnalysis } from "@/lib/profiler/initial-analysis";
+import { retryCounselorAnalysis, retryInitialAnalysis } from "@/lib/profiler/initial-analysis";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -33,7 +33,12 @@ export async function POST(_request: NextRequest, { params }: Params) {
       return jsonNoStore({ error: "AI analysis is not configured on the server.", code: "NOT_CONFIGURED" }, { status: 503 });
     }
 
-    const result = await retryInitialAnalysis(rec.id, client);
+    // Counselor-uploaded batches re-run the draft-filling counselor analysis;
+    // student batches re-run the Link-1 → Link-2 initial pipeline.
+    const source = readAutopilot(rec).initialUpload?.source;
+    const result = source === "counselor"
+      ? await retryCounselorAnalysis(rec.id, client)
+      : await retryInitialAnalysis(rec.id, client);
     if (result === "running") {
       return jsonNoStore({ error: "Analysis is already running — give it a moment.", code: "IN_PROGRESS" }, { status: 409 });
     }

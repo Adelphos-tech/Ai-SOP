@@ -222,6 +222,7 @@ export default function ProfilerPage() {
   const [fileWarnings, setFileWarnings] = useState<Record<number, string>>({});
   const [synthState, setSynthState] = useState<"pending" | "active" | "done">("pending");
   const [analyzeError, setAnalyzeError] = useState("");
+  const [failedProfileId, setFailedProfileId] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
   // ---- Two-tab workspace, synced to ?tab=guidelines(&university=<id>) ----
@@ -338,6 +339,7 @@ export default function ProfilerPage() {
   async function analyze() {
     if (!picked.length || running) return;
     setAnalyzeError("");
+    setFailedProfileId(null);
     setRunning(true); setElapsed(0);
     setFileStates(picked.map(() => "pending"));
     setFileWarnings({});
@@ -376,7 +378,10 @@ export default function ProfilerPage() {
             else if (ev.type === "file_warning") markFile(ev.index, "warning", ev.warning);
             else if (ev.type === "synthesizing") setSynthState("active");
             else if (ev.type === "complete") { setSynthState("done"); doneId = ev.profileId; }
-            else if (ev.type === "error") throw new Error(ev.error || "Analysis failed. Please try again.");
+            else if (ev.type === "error") {
+              if (ev.profileId) setFailedProfileId(ev.profileId);
+              throw new Error(ev.error || "Analysis failed. Please try again.");
+            }
           }
         }
         if (doneId) { router.push(`/profiler/${doneId}`); return; }
@@ -384,7 +389,10 @@ export default function ProfilerPage() {
       }
       // Plain JSON path (validation errors, or older server builds).
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || "Analysis failed. Please try again.");
+      if (!res.ok) {
+        if (data.profileId) setFailedProfileId(data.profileId);
+        throw new Error(data.error || "Analysis failed. Please try again.");
+      }
       router.push(`/profiler/${data.profile.id}`);
       return;
     } catch (e: any) {
@@ -523,7 +531,9 @@ export default function ProfilerPage() {
           {analyzeError && (
             <div className="mt-3 flex items-center justify-between gap-3 rounded-input border border-dvivid-error/30 bg-dvivid-error-light/50 px-3 py-2" role="alert">
               <p className="text-sm text-dvivid-error">{analyzeError}</p>
-              <SecondaryButton onClick={analyze}>Try again</SecondaryButton>
+              {failedProfileId
+                ? <SecondaryButton onClick={() => router.push(`/profiler/${failedProfileId}`)}>Open profile &amp; retry</SecondaryButton>
+                : <SecondaryButton onClick={analyze}>Try again</SecondaryButton>}
             </div>
           )}
 
