@@ -83,6 +83,92 @@ function relChecked(ts: number): string {
   return `${Math.floor(s / 60)}m ago`;
 }
 
+/** Link 1 quick-create — student uploads their own docs; the AI analyzes them. */
+function NewApplicantModal({ onClose, onCreated }: { onClose: () => void; onCreated: (id: string) => void }) {
+  const [name, setName] = useState("");
+  const [phone, setPhone] = useState("");
+  const [email, setEmail] = useState("");
+  const [uni, setUni] = useState("");
+  const [prog, setProg] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  const create = async () => {
+    setError("");
+    if (!name.trim()) { setError("Student name is required."); return; }
+    if (!phone.trim()) { setError("Add the student's WhatsApp number — that's where the upload link goes."); return; }
+    setBusy(true);
+    try {
+      const res = await fetch("/api/profiler/profiles/create-draft", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          studentName: name.trim(), phone: phone.trim(),
+          email: email.trim() || undefined,
+          targetUniversity: uni.trim() || undefined,
+          targetProgram: prog.trim() || undefined,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Could not create the applicant — please try again.");
+      onCreated(data.id);
+    } catch (e: any) {
+      setError(e?.message ?? "Could not create the applicant — please try again.");
+      setBusy(false);
+    }
+  };
+
+  const field = "w-full px-3 py-2 border border-dvivid-border rounded-input text-sm focus:outline-none focus:shadow-focus disabled:opacity-60";
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-label="New applicant">
+      <div className="absolute inset-0 bg-black/40" onClick={busy ? undefined : onClose} />
+      <div className="relative bg-white rounded-card shadow-card w-full max-w-lg p-5 sm:p-6">
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <h2 className="text-base font-semibold text-dvivid-text-primary">New Applicant — Student Uploads</h2>
+            <p className="text-xs text-dvivid-text-muted mt-1">
+              Creates the student&apos;s document-upload link. They upload their files; the AI analyzes them and prepares the questionnaire automatically.
+            </p>
+          </div>
+          <button type="button" onClick={onClose} disabled={busy} aria-label="Close"
+            className="text-dvivid-text-muted hover:text-dvivid-text-primary text-lg leading-none">×</button>
+        </div>
+        <div className="mt-4 space-y-3">
+          <label className="block text-xs font-medium text-dvivid-text-secondary">
+            Student Name <span className="text-dvivid-error">*</span>
+            <input value={name} onChange={e => setName(e.target.value)} disabled={busy} placeholder="e.g. Priya Sharma" className={`mt-1 ${field}`} />
+          </label>
+          <label className="block text-xs font-medium text-dvivid-text-secondary">
+            WhatsApp Number <span className="text-dvivid-error">*</span>
+            <input value={phone} onChange={e => setPhone(e.target.value)} disabled={busy} inputMode="tel"
+              placeholder="98765 43210 or +1 415 555 0100" className={`mt-1 ${field}`} />
+          </label>
+          <label className="block text-xs font-medium text-dvivid-text-secondary">
+            Email <span className="text-dvivid-text-muted font-normal">(optional)</span>
+            <input value={email} onChange={e => setEmail(e.target.value)} disabled={busy} type="email"
+              placeholder="student@example.com" className={`mt-1 ${field}`} />
+          </label>
+          <div>
+            <p className="text-xs font-medium text-dvivid-text-secondary mb-1">Target University <span className="text-dvivid-text-muted font-normal">(optional)</span></p>
+            <UniversityCombobox value={uni} disabled={busy} onPick={({ name }) => setUni(name)} />
+          </div>
+          <label className="block text-xs font-medium text-dvivid-text-secondary">
+            Target Program <span className="text-dvivid-text-muted font-normal">(optional)</span>
+            <input value={prog} onChange={e => setProg(e.target.value)} disabled={busy}
+              placeholder="e.g. MS Computer Science" className={`mt-1 ${field}`} />
+          </label>
+        </div>
+        {error && <p className="mt-3 text-sm text-dvivid-error" role="alert">{error}</p>}
+        <div className="mt-5 flex items-center gap-3">
+          <PrimaryButton onClick={create} disabled={busy}>
+            {busy ? "Creating…" : "Create Applicant & Link"}
+          </PrimaryButton>
+          <SecondaryButton onClick={onClose} disabled={busy}>Cancel</SecondaryButton>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export default function ProfilerPage() {
   const router = useRouter();
   const [profiles, setProfiles] = useState<ProfileRow[]>([]);
@@ -92,6 +178,7 @@ export default function ProfilerPage() {
   const [statusFilter, setStatusFilter] = useState<"" | "SUBMITTED" | "AWAITING_STUDENT" | "DRAFT" | "SOP_READY">("");
 
   const [uploadOpen, setUploadOpen] = useState(false);
+  const [newApplicantOpen, setNewApplicantOpen] = useState(false);
   const [picked, setPicked] = useState<File[]>([]);
   const [fileIssues, setFileIssues] = useState<ProfilerFileRejection[]>([]);
   const [dragging, setDragging] = useState(false);
@@ -282,7 +369,10 @@ export default function ProfilerPage() {
         title="Smart Profiler"
         subtitle="Upload a candidate's documents — the AI builds an editable profile, a profile brief, English-level calibration and ready-to-send questions."
         action={view === "profiles"
-          ? <PrimaryButton onClick={() => setUploadOpen(v => !v)}>+ Upload &amp; Analyze Documents</PrimaryButton>
+          ? <span className="flex items-center gap-2">
+              <PrimaryButton onClick={() => setNewApplicantOpen(true)}>+ New Applicant (Student Uploads)</PrimaryButton>
+              <SecondaryButton onClick={() => setUploadOpen(v => !v)}>Upload Docs Myself</SecondaryButton>
+            </span>
           : undefined}
       />
 
@@ -476,6 +566,11 @@ export default function ProfilerPage() {
           </table>
         )}
       </div>
+
+      {newApplicantOpen && (
+        <NewApplicantModal onClose={() => setNewApplicantOpen(false)}
+          onCreated={(pid) => router.push(`/profiler/${pid}`)} />
+      )}
 
       </>)}
     </PageContainer>

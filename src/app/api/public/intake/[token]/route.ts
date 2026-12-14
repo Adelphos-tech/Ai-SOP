@@ -53,6 +53,11 @@ function publicDto(rec: any) {
     : rec.status;
   const open = status === "AWAITING_STUDENT";
   const ap = readAutopilot(rec);
+  // Student-first flow: Link 1 collects documents (not questions).
+  const stage: string | null =
+    ap.autopilotState === "awaiting_initial_uploads" ? "initial_upload"
+    : ap.autopilotState === "analyzing_uploads" || ap.autopilotState === "analysis_failed" ? "upload_received"
+    : null;
   const step: 1 | 2 = open && ap.autopilotState === "awaiting_followup" ? 2 : 1;
   const answersById = new Map<string, string>(
     (Array.isArray(rec.answers) ? rec.answers : [])
@@ -65,12 +70,13 @@ function publicDto(rec: any) {
     targetProgram: rec.targetProgram ?? null,
     degreeLevel: rec.degreeLevel ?? null,
     status,
+    stage,
     expiresAt: rec.intakeExpiresAt ?? null,
     submittedAt: rec.submittedAt ?? null,
     // Questions are only meaningful while the link is open; a reopened link
     // pre-fills the student's earlier answers so they can edit and resubmit.
     step,
-    questions: open && step === 1 ? (rec.questions ?? []).map((q: any) => ({
+    questions: open && step === 1 && !stage ? (rec.questions ?? []).map((q: any) => ({
       id: q.id,
       prompt: q.prompt,
       helperText: q.helperText ?? null,
@@ -84,12 +90,12 @@ function publicDto(rec: any) {
       draftAnswer: answersById.get(q.id) ?? null,
     })) : [],
     // Optional missing-document slots — never block submission.
-    requestedDocuments: open ? (ap.requestedDocuments ?? []).map(d => ({
+    requestedDocuments: open && !stage ? (ap.requestedDocuments ?? []).map(d => ({
       id: d.id, label: d.label, reason: d.reason,
       status: d.status === "failed" ? "pending" : d.status,
       note: d.note ?? null, fileName: d.fileName ?? null,
     })) : [],
-    uploadsRemaining: open ? Math.max(0, STUDENT_UPLOAD_MAX_FILES - studentUploadCount(rec)) : 0,
+    uploadsRemaining: open && !stage ? Math.max(0, STUDENT_UPLOAD_MAX_FILES - studentUploadCount(rec)) : 0,
   };
 }
 
@@ -134,6 +140,9 @@ export async function POST(request: NextRequest, { params }: Params) {
     }
 
     const ap = readAutopilot(rec);
+    if (ap.autopilotState === "awaiting_initial_uploads" || ap.autopilotState === "analyzing_uploads" || ap.autopilotState === "analysis_failed") {
+      return jsonNoStore({ error: "Your questionnaire isn't ready yet — your counselor will send the next link shortly.", code: "NOT_READY" }, { status: 409 });
+    }
     if (ap.autopilotState === "awaiting_followup") return submitRound2(rec, ap, answers);
 
     const questions: any[] = rec.questions ?? [];

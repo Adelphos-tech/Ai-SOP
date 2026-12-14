@@ -650,6 +650,45 @@ const FORBIDDEN_DOC_RE = /passport|aadha+r|\bpan\b|pan card|\bssn\b|social secur
 
 export type RequestedDocument = RequestedDocumentState;
 
+// ---------- suggested-question assembly (shared by counselor + student-first analysis) ----------
+
+export const MIN_PROFILE_QUESTIONS = 4;
+export const MAX_PROFILE_QUESTIONS = 7;
+
+export const DEFAULT_PROFILE_QUESTIONS: { prompt: string; helperText: string | null; category: string; required: boolean }[] = [
+  { prompt: "What first drew you to this field, and what experience made you sure you want to study it further?", helperText: "A specific moment or project works best.", category: "Motivation", required: true },
+  { prompt: "Why did you choose this program and university over others?", helperText: "Mention courses, faculty, labs or location that matter to you.", category: "Program Fit", required: true },
+  { prompt: "What do you want to be doing in the first 2–3 years after graduating?", helperText: null, category: "Short-term Goals", required: true },
+  { prompt: "Where do you see your career in 5–10 years?", helperText: null, category: "Long-term Goals", required: false },
+];
+
+/**
+ * Turn Stage B's suggestedQuestions into the final saved list: capped at
+ * MAX, topped up to MIN with core defaults, then the deterministic
+ * required-question safeguard.
+ */
+export function buildProfilerQuestions<T extends { id: string; prompt: string; helperText?: string | null; category?: string | null; source: string; required: boolean }>(
+  suggested: unknown, makeId: () => string,
+): T[] {
+  const questions: T[] = (Array.isArray(suggested) ? suggested : [])
+    .filter((q: any) => q?.prompt?.trim?.())
+    .slice(0, MAX_PROFILE_QUESTIONS)
+    .map((q: any) => ({
+      id: makeId(),
+      prompt: String(q.prompt).trim(),
+      helperText: q.helperText ?? null,
+      category: q.category || "General",
+      source: "ai",
+      required: q.required === true,
+    } as T));
+  for (const d of DEFAULT_PROFILE_QUESTIONS) {
+    if (questions.length >= MIN_PROFILE_QUESTIONS) break;
+    if (questions.some((q) => q.category === d.category)) continue;
+    questions.push({ id: makeId(), ...d, source: "default" } as T);
+  }
+  return applySmartRequiredDefaults(questions);
+}
+
 export function sanitizeRequestedDocuments(raw: unknown): RequestedDocument[] {
   const seen = new Set<string>();
   const out: RequestedDocument[] = [];

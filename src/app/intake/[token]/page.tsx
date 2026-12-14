@@ -141,6 +141,8 @@ interface IntakeDto {
   targetProgram: string | null;
   degreeLevel: string | null;
   status: string;
+  /** Link 1 (student-first): collects documents instead of questions. */
+  stage?: string | null;
   expiresAt: string | null;
   submittedAt: string | null;
   /** 1 = initial questions · 2 = AI follow-up clarifications */
@@ -149,6 +151,121 @@ interface IntakeDto {
   followUpQuestions?: FollowUpQ[];
   requestedDocuments?: RequestedDoc[];
   uploadsRemaining?: number;
+}
+
+const UPLOAD_MAX_FILES = 12;
+const UPLOAD_EXTENSIONS = [".pdf", ".jpg", ".jpeg", ".png", ".docx"];
+
+const UPLOAD_CHECKLIST = [
+  "Resume / CV",
+  "Academic transcripts & marksheets",
+  "English test scorecard (IELTS / TOEFL / PTE / Duolingo)",
+  "Work or internship letters (if any)",
+];
+
+/** Link 1 — the student's whole document batch, one submit, then done. */
+function InitialUpload({ token, onDone }: { token: string; onDone: () => void }) {
+  const [files, setFiles] = useState<File[]>([]);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [dragging, setDragging] = useState(false);
+
+  const addFiles = (incoming: FileList | File[] | null) => {
+    if (!incoming) return;
+    setError("");
+    const errs: string[] = [];
+    setFiles(prev => {
+      const next = [...prev];
+      for (const f of Array.from(incoming)) {
+        const ext = f.name.slice(f.name.lastIndexOf(".")).toLowerCase();
+        if (!UPLOAD_EXTENSIONS.includes(ext)) { errs.push(`"${f.name}" — PDF, JPG, PNG or DOCX only.`); continue; }
+        if (f.size > DOC_MAX_BYTES) { errs.push(`"${f.name}" is ${(f.size / 1048576).toFixed(1)} MB — the limit is 10 MB.`); continue; }
+        if (f.size === 0) { errs.push(`"${f.name}" is empty.`); continue; }
+        if (next.length >= UPLOAD_MAX_FILES) { errs.push(`You can upload at most ${UPLOAD_MAX_FILES} files.`); break; }
+        if (next.some(x => x.name === f.name && x.size === f.size)) continue;
+        next.push(f);
+      }
+      return next;
+    });
+    if (errs.length) setError(errs.join(" "));
+  };
+
+  const submitAll = async () => {
+    if (!files.length || busy) return;
+    setError("");
+    setBusy(true);
+    try {
+      const form = new FormData();
+      for (const f of files) form.append("files", f, f.name);
+      const res = await fetch(`/api/public/intake/${token}/initial-upload`, { method: "POST", body: form });
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 409 || res.status === 410) { onDone(); return; } // already received — show the calm card
+      if (!res.ok && res.status !== 202) throw new Error(data.error || "Could not send your documents — please try again.");
+      onDone();
+    } catch (e: any) {
+      setError(e?.message ?? "Could not send your documents — check your connection and try again.");
+    } finally { setBusy(false); }
+  };
+
+  const fmtSize = (n: number) => n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`;
+
+  return (
+    <>
+      <p className="mt-2 text-sm text-dvivid-text-secondary">
+        To start your Statement of Purpose, please upload these documents (whatever you have is fine):
+      </p>
+      <ul className="mt-3 space-y-1.5">
+        {UPLOAD_CHECKLIST.map(item => (
+          <li key={item} className="flex items-start gap-2 text-sm text-dvivid-text-secondary">
+            <span className="mt-0.5 inline-block h-4 w-4 shrink-0 rounded-full border border-dvivid-primary/50 text-dvivid-primary text-[10px] leading-4 text-center">✓</span>
+            {item}
+          </li>
+        ))}
+      </ul>
+
+      <label
+        onDragOver={e => { e.preventDefault(); setDragging(true); }}
+        onDragLeave={() => setDragging(false)}
+        onDrop={e => { e.preventDefault(); setDragging(false); addFiles(e.dataTransfer.files); }}
+        className={`mt-5 flex flex-col items-center justify-center gap-1.5 rounded-card border-2 border-dashed px-4 py-8 text-center cursor-pointer transition-colors ${dragging ? "border-dvivid-primary bg-dvivid-primary-light/40" : "border-dvivid-border bg-dvivid-surface-alt/40 hover:border-dvivid-primary/60"}`}
+      >
+        <span className="text-2xl" aria-hidden>📄</span>
+        <span className="text-sm font-medium text-dvivid-primary">Tap to choose files, or drag them here</span>
+        <span className="text-[11px] text-dvivid-text-muted">PDF, JPG, PNG or DOCX · up to 10 MB each · {UPLOAD_MAX_FILES} files max</span>
+        <input type="file" accept={DOC_ACCEPT} multiple className="hidden" onChange={e => { addFiles(e.target.files); e.target.value = ""; }} />
+      </label>
+
+      {files.length > 0 && (
+        <div className="mt-4 flex flex-wrap gap-2">
+          {files.map((f, i) => (
+            <span key={`${f.name}-${i}`} className="inline-flex items-center gap-1.5 pl-3 pr-1.5 py-1.5 rounded-full bg-dvivid-surface-alt border border-dvivid-border text-xs text-dvivid-text-primary">
+              <span className="max-w-[180px] truncate">{f.name}</span>
+              <span className="text-[10px] text-dvivid-text-muted">{fmtSize(f.size)}</span>
+              <button type="button" onClick={() => setFiles(prev => prev.filter((_, j) => j !== i))}
+                aria-label={`Remove ${f.name}`}
+                className="ml-0.5 h-5 w-5 rounded-full text-dvivid-text-muted hover:bg-dvivid-error-light hover:text-dvivid-error">×</button>
+            </span>
+          ))}
+        </div>
+      )}
+
+      {error && <p className="mt-4 text-sm text-dvivid-error" role="alert">{error}</p>}
+
+      <button
+        onClick={submitAll}
+        disabled={!files.length || busy}
+        className="mt-6 w-full sm:w-auto px-6 py-3 rounded-button bg-dvivid-primary text-white text-sm font-semibold hover:bg-dvivid-primary-dark transition-colors disabled:opacity-60"
+      >
+        {busy ? "Sending…" : `Submit All Documents${files.length ? ` (${files.length})` : ""}`}
+      </button>
+      {busy && (
+        <p className="mt-3 text-xs text-dvivid-text-secondary flex items-center gap-2" role="status">
+          <span className="inline-block h-3.5 w-3.5 border-2 border-dvivid-primary border-t-transparent rounded-full animate-spin" />
+          Uploading your documents — keep this page open…
+        </p>
+      )}
+    </>
+  );
 }
 
 function StateCard({ title, body, tone }: { title: string; body: string; tone: "ok" | "warn" | "err" }) {
@@ -170,6 +287,7 @@ export default function IntakePage() {
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [submitting, setSubmitting] = useState(false);
   const [submittedAt, setSubmittedAt] = useState<string | null>(null);
+  const [docsReceived, setDocsReceived] = useState(false);
   const [error, setError] = useState("");
   const [skipped, setSkipped] = useState<Record<string, boolean>>({});
 
@@ -299,7 +417,9 @@ export default function IntakePage() {
   }, [dto, submitting, requiredMissing, token, answers, draftKey]);
 
   const first = (dto?.candidateName ?? "").split(" ")[0] || "there";
-  const heading = state === "ready" && dto?.status === "AWAITING_STUDENT" && dto.step === 2
+  const heading = state === "ready" && dto?.status === "AWAITING_STUDENT" && dto.stage === "initial_upload"
+    ? `Hi ${first}, please upload your documents`
+    : state === "ready" && dto?.status === "AWAITING_STUDENT" && dto.step === 2
     ? `Almost done, ${first}! Just ${dto.followUpQuestions?.length ?? 1} quick clarification${(dto.followUpQuestions?.length ?? 1) === 1 ? "" : "s"}`
     : state === "ready" && dto?.status === "AWAITING_STUDENT"
     ? `Hi ${first}, please answer these questions for your Statement of Purpose`
@@ -361,7 +481,16 @@ export default function IntakePage() {
                   body="Thank you — your answers are with your counselor and they'll use them to draft your Statement of Purpose. You don't need to do anything else on this page." /></div>
               )}
 
-              {dto.status === "AWAITING_STUDENT" && dto.step === 2 && (
+              {dto.status === "AWAITING_STUDENT" && (dto.stage === "initial_upload" || docsReceived) && !docsReceived && (
+                <InitialUpload token={token} onDone={() => setDocsReceived(true)} />
+              )}
+
+              {dto.status === "AWAITING_STUDENT" && (dto.stage === "upload_received" || docsReceived) && (
+                <div className="mt-5"><StateCard tone="ok" title="Documents received!"
+                  body="Our team is reviewing them and will send you a short follow-up link on WhatsApp shortly. You don't need to do anything else on this page." /></div>
+              )}
+
+              {dto.status === "AWAITING_STUDENT" && !dto.stage && !docsReceived && dto.step === 2 && (
                 <>
                   <p className="mt-2 text-sm text-dvivid-text-secondary">
                     Your first answers are saved. Adding a bit more detail here will make your SOP much stronger.
@@ -419,7 +548,7 @@ export default function IntakePage() {
                 </>
               )}
 
-              {dto.status === "AWAITING_STUDENT" && dto.step !== 2 && (
+              {dto.status === "AWAITING_STUDENT" && !dto.stage && !docsReceived && dto.step !== 2 && (
                 <>
                   <p className="mt-2 text-xs text-dvivid-text-muted">
                     {dto.questions.length} questions · required ones are marked · your typing is saved on this device automatically

@@ -13,7 +13,7 @@ import { getOpenAIClient } from "@/lib/ai/openai-client";
 import { emitEvent } from "@/lib/observability/events";
 import {
   analyzeFiles, synthesizeProfile, profilerModel, profilerExtractModel, fileKind, STAGE_A_BUDGET_MS,
-  type AnalyzeProgressEvent, type FileResult, applySmartRequiredDefaults, sanitizeRequestedDocuments } from "@/lib/profiler/document-analysis";
+  type AnalyzeProgressEvent, type FileResult, buildProfilerQuestions, sanitizeRequestedDocuments } from "@/lib/profiler/document-analysis";
 import { computeEnglishCalibration, type EnglishSubScores } from "@/lib/profiler/ielts-calibration";
 import { normalizeOfficialDomain } from "@/lib/profiler/university-guidelines";
 import { createProfilerProfile, type ProfilerRecord, type SuggestedQuestion } from "@/lib/profiler/profiler-store";
@@ -25,16 +25,7 @@ import { randomUUID } from "crypto";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-const MIN_QUESTIONS = 4;
-const MAX_QUESTIONS = 7;
 const HEARTBEAT_MS = 10_000;
-
-const DEFAULT_QUESTIONS: Omit<SuggestedQuestion, "id" | "source">[] = [
-  { prompt: "What first drew you to this field, and what experience made you sure you want to study it further?", helperText: "A specific moment or project works best.", category: "Motivation", required: true },
-  { prompt: "Why did you choose this program and university over others?", helperText: "Mention courses, faculty, labs or location that matter to you.", category: "Program Fit", required: true },
-  { prompt: "What do you want to be doing in the first 2–3 years after graduating?", helperText: null, category: "Short-term Goals", required: true },
-  { prompt: "Where do you see your career in 5–10 years?", helperText: null, category: "Long-term Goals", required: false },
-];
 
 interface AnalysisInput {
   files: { index: number; fileName: string; mime: string; size: number; buffer: Buffer }[];
@@ -113,26 +104,9 @@ async function runAnalysis(input: AnalysisInput): Promise<AnalysisOutcome> {
     .find((e): e is EnglishSubScores => !!e && (e.writing != null || e.overall != null || e.production != null || e.cefr != null)) ?? null;
   const englishCalibration = computeEnglishCalibration({ subScores: english });
 
-  const questions: SuggestedQuestion[] = (stageB.synthesis.suggestedQuestions ?? [])
-    .filter((q) => q?.prompt?.trim())
-    .slice(0, MAX_QUESTIONS)
-    .map((q) => ({
-      id: randomUUID(),
-      prompt: q.prompt.trim(),
-      helperText: q.helperText ?? null,
-      category: q.category || "General",
-      source: "ai" as const,
-      required: q.required === true,
-    }));
-  // Guarantee at least 4: top up with core SOP prompts the AI didn't cover.
-  for (const d of DEFAULT_QUESTIONS) {
-    if (questions.length >= MIN_QUESTIONS) break;
-    if (questions.some((q) => q.category === d.category)) continue;
-    questions.push({ id: randomUUID(), ...d, source: "default" });
-  }
-  // Deterministic safeguard — core SOP pillars are always required even if
-  // the model under-marked them. Runs only here on fresh synthesis.
-  const finalQuestions = applySmartRequiredDefaults(questions);
+  // AI questions (max 7), topped up with core SOP defaults (min 4), with
+  // the deterministic required safeguard — core pillars are always required.
+  const finalQuestions = buildProfilerQuestions<SuggestedQuestion>(stageB.synthesis.suggestedQuestions, randomUUID);
 
   const record = await createProfilerProfile({
     createdByConsultantId: consultantId,

@@ -7,6 +7,12 @@ export const WHATSAPP_TEMPLATE_PLACEHOLDERS = ["{{student_name}}", "{{link}}", "
 export const DEFAULT_WHATSAPP_TEMPLATE =
   "Hi {{student_name}}! This is your D-Vivid counselor. Please answer a few short questions for your Statement of Purpose — it takes about 10 minutes and your answers save automatically:\n{{link}}\n\nAny questions? Message me on WhatsApp at {{counselor_phone}}.";
 
+export const DEFAULT_WHATSAPP_UPLOAD_TEMPLATE =
+  "Hi {{student_name}}! This is your D-Vivid counselor. Please upload your academic documents — resume/CV, transcripts & marksheets, and any English test scorecard (IELTS/TOEFL/PTE) — here so we can start your Statement of Purpose:\n{{link}}\n\nAny questions? Message me on WhatsApp at {{counselor_phone}}.";
+
+export const DEFAULT_WHATSAPP_UPLOAD_REMINDER_TEMPLATE =
+  "Hi {{student_name}}, a gentle reminder to upload your documents for your Statement of Purpose:\n{{link}}\n\nAny questions? Message me on WhatsApp at {{counselor_phone}}.";
+
 export const DEFAULT_WHATSAPP_REMINDER_TEMPLATE =
   "Hi {{student_name}}, a gentle reminder to finish your Statement of Purpose questionnaire — your earlier answers are saved:\n{{link}}\n\nAny questions? Message me on WhatsApp at {{counselor_phone}}.";
 

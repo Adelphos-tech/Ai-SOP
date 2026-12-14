@@ -4,7 +4,21 @@
 // Lives in profile_json.autopilot — absent on rows created before
 // autopilot, so every reader derives a sensible state from status.
 
-export type AutopilotState = "draft" | "waiting_student" | "awaiting_followup" | "ready_for_sop" | "sop_ready" | "revoked";
+export type AutopilotState =
+  | "awaiting_initial_uploads" | "analyzing_uploads" | "analysis_failed"
+  | "draft" | "waiting_student" | "awaiting_followup" | "ready_for_sop" | "sop_ready" | "revoked";
+
+/** Student-first flow: Link 1 collects documents, the AI analyzes, Link 2 collects answers. */
+export interface InitialUploadData {
+  status: "awaiting" | "analyzing" | "analyzed" | "failed";
+  fileCount?: number;
+  /** File names/sizes the student sent (bytes are never persisted). */
+  files?: { name: string; size: number }[];
+  submittedAt?: string | null;
+  analyzedAt?: string | null;
+  /** Plain-English reason when status is "failed". */
+  error?: string | null;
+}
 export type GapStatusValue =
   | "resolved_by_answer" | "needs_followup" | "needs_document"
   | "counselor_check" | "unavailable_write_around" | "verified_by_upload";
@@ -57,6 +71,8 @@ export interface RequestedDocumentState {
 }
 
 export interface AutopilotData {
+  /** Link 1 — the student's initial document upload (student-first flow). */
+  initialUpload?: InitialUploadData;
   /** Official documents the student is asked to upload on the intake link (Commit 3). */
   requestedDocuments?: RequestedDocumentState[];
   /** Counselor send-outs of the intake link (Commit 2). */
@@ -84,11 +100,18 @@ export function autopilotStateFor(rec: { status: string; profile?: any }): Autop
   if (rec.status === "REVOKED") return "revoked";
   if (rec.status === "DRAFT") return "draft";
   if (rec.status === "SUBMITTED") return "ready_for_sop";
-  if (rec.status === "AWAITING_STUDENT") return a.autopilotState === "awaiting_followup" ? "awaiting_followup" : "waiting_student";
+  if (rec.status === "AWAITING_STUDENT") {
+    const s = a.autopilotState;
+    if (s === "awaiting_followup" || s === "awaiting_initial_uploads" || s === "analyzing_uploads" || s === "analysis_failed") return s;
+    return "waiting_student";
+  }
   return "draft";
 }
 
 export const AUTOPILOT_PILL: Record<AutopilotState, { label: string; tone: string } | null> = {
+  awaiting_initial_uploads: { label: "Waiting for Docs", tone: "bg-indigo-100 text-indigo-700" },
+  analyzing_uploads: { label: "Analyzing Docs", tone: "bg-indigo-100 text-indigo-700" },
+  analysis_failed: { label: "Analysis Failed", tone: "bg-dvivid-error-light/60 text-dvivid-error" },
   draft: null,
   waiting_student: { label: "Waiting on Student", tone: "bg-dvivid-warning-light text-dvivid-warning" },
   awaiting_followup: { label: "AI Follow-Up", tone: "bg-orange-100 text-orange-700" },

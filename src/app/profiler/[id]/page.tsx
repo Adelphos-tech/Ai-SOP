@@ -15,9 +15,11 @@ import { calibrationDisplayBasis, englishTestDisplay, CANONICAL_OVERRIDE_VALUE, 
 import MergeDocumentsPanel from "@/components/profiler/MergeDocumentsPanel";
 import { useVisibilityPolling } from "@/lib/profiler/use-visibility-polling";
 import { UniversityCombobox } from "@/components/profiler/UniversityCombobox";
-import { autopilotStateFor, readAutopilot, GAP_STATUS_LABEL, type AutopilotState, type DeliveryData } from "@/lib/profiler/autopilot-state";
+import { autopilotStateFor, readAutopilot, GAP_STATUS_LABEL, type AutopilotState, type DeliveryData, type InitialUploadData } from "@/lib/profiler/autopilot-state";
 import {
-  DEFAULT_WHATSAPP_REMINDER_TEMPLATE, DEFAULT_WHATSAPP_TEMPLATE, formatPhoneForDisplay, renderWhatsAppTemplate,
+  DEFAULT_WHATSAPP_REMINDER_TEMPLATE, DEFAULT_WHATSAPP_TEMPLATE,
+  DEFAULT_WHATSAPP_UPLOAD_REMINDER_TEMPLATE, DEFAULT_WHATSAPP_UPLOAD_TEMPLATE,
+  formatPhoneForDisplay, renderWhatsAppTemplate,
 } from "@/lib/settings/whatsapp-template";
 
 const TIER_LABEL: Record<string, string> = {
@@ -100,13 +102,15 @@ interface SendControls {
 
 const isWaDone = (s?: string) => s === "sent" || s === "opened_whatsapp";
 
-function StudentPhoneInput({ send, tone }: { send: SendControls; tone: "amber" | "orange" }) {
+function StudentPhoneInput({ send, tone }: { send: SendControls; tone: "amber" | "orange" | "indigo" }) {
+  const textCls = tone === "amber" ? "text-amber-900" : tone === "orange" ? "text-orange-900" : "text-indigo-900";
+  const borderCls = tone === "amber" ? "border-amber-300" : tone === "orange" ? "border-orange-300" : "border-indigo-300";
   return (
-    <label className={`text-[11px] ${tone === "amber" ? "text-amber-900" : "text-orange-900"}`}>
+    <label className={`text-[11px] ${textCls}`}>
       <span className="block mb-0.5">Student WhatsApp (To)</span>
       <input value={send.phone} onChange={e => send.setPhone(e.target.value)} inputMode="tel"
         placeholder="98765 43210 or +1 415 555 0100" aria-label="Student WhatsApp number"
-        className={`w-52 px-2 py-1.5 border ${tone === "amber" ? "border-amber-300" : "border-orange-300"} rounded text-sm bg-white focus:outline-none focus:shadow-focus`} />
+        className={`w-52 px-2 py-1.5 border ${borderCls} rounded text-sm bg-white focus:outline-none focus:shadow-focus`} />
     </label>
   );
 }
@@ -146,9 +150,12 @@ function DeliveryChips({ delivery }: { delivery: DeliveryData | undefined }) {
 }
 
 function AutopilotBanner({ state, followUpCount, canShare, linkLive, linkCopied, waCopied, generating,
+  questionCount, pendingDocCount, initialUpload, retrying, onRetry,
   onCopyLink, onCopyWhatsApp, onGenerate, onOpenSop, send, docsNote }: {
   state: AutopilotState; followUpCount: number; canShare: boolean; linkLive: boolean;
   linkCopied: boolean; waCopied: boolean; generating: boolean;
+  questionCount: number; pendingDocCount: number;
+  initialUpload: InitialUploadData | undefined; retrying: boolean; onRetry: () => void;
   onCopyLink: () => void; onCopyWhatsApp: () => void;
   onGenerate: () => void; onOpenSop: () => void; send: SendControls; docsNote?: string | null;
 }) {
@@ -159,6 +166,70 @@ function AutopilotBanner({ state, followUpCount, canShare, linkLive, linkCopied,
   const shell = "mb-4 rounded-card border-2 px-4 py-3.5";
   const emailOn = !!send.config?.emailConfigured;
   const sentOnce = isWaDone(send.delivery?.whatsapp?.status) || send.delivery?.email?.status === "sent";
+  if (state === "awaiting_initial_uploads") {
+    const label = send.sending === "initial" ? "Opening…" : "Send Upload Link on WhatsApp";
+    return (
+      <div className={`${shell} border-indigo-300 bg-indigo-50`} role="status" data-autopilot="awaiting_initial_uploads">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <p className="text-sm font-semibold text-indigo-900">Step 1: Send Document Upload Link</p>
+            <p className="text-xs text-indigo-800 mt-0.5">
+              The student uploads their documents on the link — the AI analyzes them automatically and prepares the questionnaire.
+            </p>
+          </div>
+          <DeliveryChips delivery={send.delivery} />
+        </div>
+        <div className="mt-3 flex flex-wrap items-end gap-2" data-slot="send-controls">
+          <StudentPhoneInput send={send} tone="indigo" />
+          <PrimaryButton onClick={() => send.onSend("initial")} disabled={!!send.sending}>{label}</PrimaryButton>
+          {sentOnce && linkLive && (
+            <SecondaryButton onClick={() => send.onSend("reminder")} disabled={!!send.sending}>
+              {send.sending === "reminder" ? "Opening…" : "Send Reminder"}
+            </SecondaryButton>
+          )}
+          <SecondaryButton onClick={onCopyLink} disabled={!linkLive}>{linkCopied ? "Link Copied ✓" : "Copy Link"}</SecondaryButton>
+          <SecondaryButton onClick={onCopyWhatsApp} disabled={!linkLive}>{waCopied ? "Message Copied ✓" : "Copy Message"}</SecondaryButton>
+        </div>
+        {send.error && <p className="mt-2 text-xs text-dvivid-error" role="alert">{send.error}</p>}
+        <CounselorPhoneHint phone={send.counselorPhone} />
+        {docsLine}
+      </div>
+    );
+  }
+  if (state === "analyzing_uploads") {
+    const n = initialUpload?.fileCount ?? 0;
+    return (
+      <div className={`${shell} border-indigo-300 bg-indigo-50 animate-pulse`} role="status" data-autopilot="analyzing_uploads">
+        <div className="flex items-center gap-3">
+          <span className="inline-block h-4 w-4 shrink-0 border-2 border-indigo-500 border-t-transparent rounded-full animate-spin" />
+          <div>
+            <p className="text-sm font-semibold text-indigo-900">
+              Student Uploaded {n} Doc{n === 1 ? "" : "s"} · AI Analyzing…
+            </p>
+            <p className="text-xs text-indigo-800 mt-0.5">
+              Reading the documents and preparing the questionnaire — this page updates automatically when it finishes.
+            </p>
+          </div>
+        </div>
+      </div>
+    );
+  }
+  if (state === "analysis_failed") {
+    return (
+      <div className={`${shell} border-dvivid-error/50 bg-dvivid-error-light/40`} role="status" data-autopilot="analysis_failed">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <p className="text-sm font-semibold text-dvivid-error">Document Analysis Failed</p>
+            <p className="text-xs text-dvivid-text-secondary mt-0.5">
+              {initialUpload?.error || "The AI couldn't finish reading the student's documents."} The student's files are safe — retry once, or upload them yourself from the Profiler desk.
+            </p>
+          </div>
+          <PrimaryButton onClick={onRetry} disabled={retrying}>{retrying ? "Retrying…" : "Retry Analysis"}</PrimaryButton>
+        </div>
+        {docsLine}
+      </div>
+    );
+  }
   if (state === "draft" || state === "waiting_student") {
     const label = send.sending === "initial" ? "Opening…" : send.emailOn && emailOn ? "Send on WhatsApp & Email" : "Send on WhatsApp";
     return (
@@ -167,7 +238,9 @@ function AutopilotBanner({ state, followUpCount, canShare, linkLive, linkCopied,
           <div>
             <p className="text-sm font-semibold text-amber-900">Step 1: Send to Student</p>
             <p className="text-xs text-amber-800 mt-0.5">
-              {canShare
+              {initialUpload?.status === "analyzed"
+                ? `Analysis complete — ${questionCount} question${questionCount === 1 ? "" : "s"}${pendingDocCount ? ` (and ${pendingDocCount} missing doc request${pendingDocCount === 1 ? "" : "s"})` : ""} ready.`
+                : canShare
                 ? "One click sends the questionnaire link — AI follows up automatically if any answer is too thin."
                 : "Add at least one question in Questions & Answers first."}
             </p>
@@ -362,6 +435,8 @@ export default function ProfilerDetailPage() {
   const [mergeBanner, setMergeBanner] = useState("");
   const [newSuggestions, setNewSuggestions] = useState<any[]>([]);
   const [submittedBanner, setSubmittedBanner] = useState<"clean" | "dirty" | null>(null);
+  const [retrying, setRetrying] = useState(false);
+  const [retryError, setRetryError] = useState("");
   const pendingFresh = useRef<any>(null);
   const stateRef = useRef({ rec: null as any, dirty: false, sopDirty: false });
   stateRef.current = { rec, dirty, sopDirty };
@@ -391,6 +466,17 @@ export default function ProfilerDetailPage() {
     const fresh = data.profile;
     if (!fresh) return;
     const cur = stateRef.current;
+    const curAp = cur.rec ? autopilotStateFor(cur.rec) : null;
+    const freshAp = autopilotStateFor(fresh);
+    if (curAp === "analyzing_uploads" && freshAp !== "analyzing_uploads") {
+      // Background initial-upload analysis finished — the whole profile changed.
+      if (!cur.dirty && !cur.sopDirty) {
+        setRec(fresh); setSopDraft(null);
+      } else {
+        setRec((r: any) => r ? { ...r, status: fresh.status, intakeToken: fresh.intakeToken, intakeExpiresAt: fresh.intakeExpiresAt, profile: { ...(r.profile ?? {}), autopilot: fresh.profile?.autopilot } } : r);
+      }
+      return;
+    }
     if (cur.rec?.status === "AWAITING_STUDENT" && fresh.status === "SUBMITTED") {
       if (!cur.dirty && !cur.sopDirty) {
         pendingFresh.current = null;
@@ -526,10 +612,15 @@ export default function ProfilerDetailPage() {
   const lifecycle = (action: "REOPEN" | "REVOKE" | "REGENERATE") => callIntake("PATCH", { action });
 
   const shareUrl = rec?.intakeToken ? `${window.location.origin}/intake/${rec.intakeToken}` : null;
-  const buildWaMessage = (url: string, reminder = false) => renderWhatsAppTemplate(
-    reminder ? DEFAULT_WHATSAPP_REMINDER_TEMPLATE : counselorWa.template,
-    { student_name: rec?.candidateName?.trim().split(/\s+/)[0] ?? "", link: url, counselor_phone: counselorWa.phone },
-  );
+  const buildWaMessage = (url: string, reminder = false) => {
+    // Link 1 asks for document uploads; Link 2 asks the questionnaire questions.
+    const uploadStage = !!rec && autopilotStateFor(rec) === "awaiting_initial_uploads";
+    const template = uploadStage
+      ? (reminder ? DEFAULT_WHATSAPP_UPLOAD_REMINDER_TEMPLATE : DEFAULT_WHATSAPP_UPLOAD_TEMPLATE)
+      : (reminder ? DEFAULT_WHATSAPP_REMINDER_TEMPLATE : counselorWa.template);
+    return renderWhatsAppTemplate(template,
+      { student_name: rec?.candidateName?.trim().split(/\s+/)[0] ?? "", link: url, counselor_phone: counselorWa.phone });
+  };
   const whatsappMessage = shareUrl ? buildWaMessage(shareUrl) : null;
   const whatsappUrl = whatsappMessage ? `https://wa.me/?text=${encodeURIComponent(whatsappMessage)}` : null;
   const [waCopied, setWaCopied] = useState(false);
@@ -614,6 +705,19 @@ export default function ProfilerDetailPage() {
     if (!shareUrl) return;
     try { await navigator.clipboard.writeText(shareUrl); setLinkCopied(true); setTimeout(() => setLinkCopied(false), 2000); } catch { /* clipboard denied */ }
   };
+
+  async function retryAnalysis() {
+    setRetrying(true); setRetryError("");
+    try {
+      const res = await fetch(`/api/profiler/profiles/${id}/retry-analysis`, { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok && res.status !== 202) throw new Error(data.error || "Could not retry — please try again.");
+      await syncServerOwned();
+    } catch (e: any) {
+      setRetryError(e?.message ?? "Could not retry — please try again.");
+      setSendError(e?.message ?? "Could not retry — please try again.");
+    } finally { setRetrying(false); }
+  }
 
   async function generateSopDraft() {
     setGenError(""); setGenerating(true); setGenElapsed(0);
@@ -821,6 +925,10 @@ export default function ProfilerDetailPage() {
         state={autopilotState} followUpCount={followUps.length}
         canShare={questions.length > 0} linkLive={!!intakeLive}
         linkCopied={linkCopied} waCopied={waCopied} generating={generating}
+        questionCount={questions.length}
+        pendingDocCount={requestedDocs.filter(d => d.status === "pending").length}
+        initialUpload={autopilot.initialUpload}
+        retrying={retrying} onRetry={retryAnalysis}
         onCopyLink={copyLinkEnsured}
         onCopyWhatsApp={copyWhatsAppEnsured}
         onGenerate={() => { setTab("sop"); generateSopDraft(); }}

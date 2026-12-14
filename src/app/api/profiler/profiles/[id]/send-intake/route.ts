@@ -12,10 +12,12 @@ import { jsonNoStore, requireUser } from "@/lib/auth/rbac";
 import { emitEvent } from "@/lib/observability/events";
 import { getProfilerProfile, updateProfilerProfile } from "@/lib/profiler/profiler-store";
 import { intakeShareUrl, isIntakeLinkActive, issueIntakeLink } from "@/lib/profiler/intake-link";
-import { readAutopilot, type DeliveryData } from "@/lib/profiler/intake-followup";
+import { autopilotStateFor, readAutopilot, type DeliveryData } from "@/lib/profiler/intake-followup";
 import { getCounselorSettings } from "@/lib/settings/counselor-settings";
 import {
-  DEFAULT_WHATSAPP_REMINDER_TEMPLATE, DEFAULT_WHATSAPP_TEMPLATE, buildWaMeUrl, renderWhatsAppTemplate,
+  DEFAULT_WHATSAPP_REMINDER_TEMPLATE, DEFAULT_WHATSAPP_TEMPLATE,
+  DEFAULT_WHATSAPP_UPLOAD_REMINDER_TEMPLATE, DEFAULT_WHATSAPP_UPLOAD_TEMPLATE,
+  buildWaMeUrl, renderWhatsAppTemplate,
 } from "@/lib/settings/whatsapp-template";
 import {
   DeliveryInputError, getDeliveryConfigStatus, normalizeStudentEmail, normalizeWhatsAppPhone,
@@ -49,7 +51,15 @@ export async function POST(request: NextRequest, { params }: Params) {
     if (rec.status === "SUBMITTED" || rec.status === "SOP_READY") {
       return jsonNoStore({ error: "The student has already submitted their answers — no need to send the link again.", code: "ALREADY_SUBMITTED" }, { status: 409 });
     }
-    if (!rec.questions?.length) {
+    const state = autopilotStateFor(rec);
+    if (state === "analyzing_uploads") {
+      return jsonNoStore({ error: "The student's documents are still being analyzed — send the questionnaire link once it finishes.", code: "ANALYZING" }, { status: 409 });
+    }
+    if (state === "analysis_failed") {
+      return jsonNoStore({ error: "The document analysis failed — retry it (or upload the files yourself) before sending the questionnaire link.", code: "ANALYSIS_FAILED" }, { status: 409 });
+    }
+    // Link 1 (awaiting_initial_uploads) has no questions yet — that's the point.
+    if (state !== "awaiting_initial_uploads" && !rec.questions?.length) {
       return jsonNoStore({ error: "Add at least one question before sending the link.", code: "NO_QUESTIONS" }, { status: 400 });
     }
 
@@ -116,7 +126,10 @@ export async function POST(request: NextRequest, { params }: Params) {
     let whatsappMessage: string | null = null;
     if (webMode) {
       const settings = await getCounselorSettings(me.id);
-      const template = purpose === "reminder" ? DEFAULT_WHATSAPP_REMINDER_TEMPLATE : (settings.whatsappTemplate || DEFAULT_WHATSAPP_TEMPLATE);
+      // Link 1 asks for documents; Link 2 asks the questionnaire questions.
+      const template = state === "awaiting_initial_uploads"
+        ? (purpose === "reminder" ? DEFAULT_WHATSAPP_UPLOAD_REMINDER_TEMPLATE : DEFAULT_WHATSAPP_UPLOAD_TEMPLATE)
+        : purpose === "reminder" ? DEFAULT_WHATSAPP_REMINDER_TEMPLATE : (settings.whatsappTemplate || DEFAULT_WHATSAPP_TEMPLATE);
       whatsappMessage = renderWhatsAppTemplate(template, { student_name: first, link: intakeUrl, counselor_phone: settings.whatsappPhone });
       whatsappUrl = buildWaMeUrl(phone!, whatsappMessage);
       const prev = wa ?? { sentAt: null, lastReminderAt: null, reminderCount: 0 } as any;
@@ -180,7 +193,8 @@ export async function POST(request: NextRequest, { params }: Params) {
 
     const anyOk = Object.values(results).some(r => r.ok);
     emitEvent("profiler_intake_sent", {
-      profileId: rec.id, purpose, provider: delivery.whatsapp?.provider ?? null, mode: webMode ? "whatsapp_web" : "api",
+      profileId: rec.id, purpose, linkStage: state === "awaiting_initial_uploads" ? "document_upload" : "questionnaire",
+      provider: delivery.whatsapp?.provider ?? null, mode: webMode ? "whatsapp_web" : "api",
       whatsapp: results.whatsapp ? (results.whatsapp.ok ? "sent" : "failed") : "skipped",
       email: results.email ? (results.email.ok ? "sent" : "failed") : "skipped",
     });
