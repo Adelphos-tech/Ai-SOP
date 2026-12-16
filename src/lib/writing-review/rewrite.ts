@@ -37,6 +37,43 @@ export function rewriteCostUsd(text: string, mode: RewriteMode): number {
   return (words / 1000) * ryneModelPricePer1k(mode);
 }
 
+/** Documented Ryne `settings` object — explicit length + register
+ *  controls so a pass stays within ~±5–8% of the input word count
+ *  instead of drifting to Ryne's wide defaults (observed +32% on a
+ *  1,000-word SOP). */
+export interface RyneHumanizerSettings {
+  lengthRatio: number;
+  maxLengthVariation: number;
+  academicLevel: string;
+  formalityLevel: number;
+  regionalStyle: string;
+}
+
+/** Premium rewriters (titan/apex and auto-discovered models) expand
+ *  more aggressively → tighter ratio; Balanced stays near 1.0. */
+export function humanizerSettings(mode: RewriteMode, regionalStyle?: string): RyneHumanizerSettings {
+  return {
+    lengthRatio: normalizeRyneModel(mode) === "balanced" ? 0.98 : 0.92,
+    maxLengthVariation: 5,
+    academicLevel: "Graduate",
+    formalityLevel: 75,
+    regionalStyle: regionalStyle?.trim() || "General",
+  };
+}
+
+/** regionalStyle for a target country — US applications get American
+ *  English, everything else stays neutral. */
+export function regionalStyleForCountry(country?: string | null): string {
+  return !!country && /united states|^u\.?s\.?a?\.?$|america/i.test(country.trim()) ? "US" : "General";
+}
+
+/** Titan/Apex occasionally emit shorthand "!" artifacts — out of
+ *  register for an academic SOP. "!" runs outside quoted spans become
+ *  "."; quoted speech is left untouched. */
+export function neutralizeExclamations(text: string): string {
+  return text.replace(/“[^”\n]*”|"[^"\n]*"|!+/g, m => (m[0] === "!" ? "." : m));
+}
+
 export interface RewriteRequestOptions {
   /** Exact passage text, verified against the authorized version. */
   text: string;
@@ -50,6 +87,8 @@ export interface RewriteRequestOptions {
   actorId?: string | null;
   /** Authorization context recorded on the ledger event. */
   ids?: { studentId?: string; applicationId?: string; documentId?: string; versionId?: string };
+  /** Target-country English variant for Ryne settings. */
+  regionalStyle?: string;
   signal?: AbortSignal;
   fetcher?: typeof fetch;
 }
@@ -212,7 +251,10 @@ export async function runRewrite(opts: RewriteRequestOptions): Promise<RewriteOu
       return { kind: "CANCELLED" };
     }
 
-    const call = await callRyneHumanizer({ text, mode, key, signal: opts.signal, fetcher: opts.fetcher });
+    const call = await callRyneHumanizer({
+      text, mode, key, regionalStyle: opts.regionalStyle,
+      signal: opts.signal, fetcher: opts.fetcher,
+    });
     if (!call.ok) {
       // Ambiguous — the request may have been billed; keep the
       // reservation as UNKNOWN, never silently released.
@@ -226,7 +268,7 @@ export async function runRewrite(opts: RewriteRequestOptions): Promise<RewriteOu
     return {
       kind: "OK",
       suggestion: {
-        content: call.content,
+        content: neutralizeExclamations(call.content),
         mode,
         aiScore: call.aiScore,
         aiScoreUnavailable: call.aiScoreUnavailable,
@@ -310,7 +352,7 @@ export function classifyRyneHttpError(status: number, body: any): { code: string
  * rewrite is an error, never returned as content.
  */
 export async function callRyneHumanizer(opts: {
-  text: string; mode: RewriteMode; key: string;
+  text: string; mode: RewriteMode; key: string; regionalStyle?: string;
   signal?: AbortSignal; fetcher?: typeof fetch; timeoutMs?: number;
 }): Promise<HumanizerCall> {
   const timeoutMs = opts.timeoutMs ?? TIMEOUT_MS;
@@ -332,6 +374,7 @@ export async function callRyneHumanizer(opts: {
         tone: "academic",           // required by Balanced; ignored by Titan
         purpose: "statement of purpose / admissions essay",
         language: "english",        // Titan is English-only per docs
+        settings: humanizerSettings(opts.mode, opts.regionalStyle),
       }),
       signal: ac.signal,
     });

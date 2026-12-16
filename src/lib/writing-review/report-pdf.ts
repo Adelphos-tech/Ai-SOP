@@ -27,6 +27,31 @@ export function detectorDisplayName(id: string): string {
   return DETECTOR_DISPLAY_NAME[id as DetectorId] ?? id;
 }
 
+/** Rank for choosing the single card when several detectors share one
+ *  public label — a real result always beats a placeholder tile. */
+const CARD_STATUS_RANK: Record<DetectorScore["status"], number> = {
+  SCORED: 4, ERROR: 3, PENDING: 2, NOT_CONNECTED: 1, UNAVAILABLE: 0,
+};
+
+/** One card per public label. Reilaa's standalone check and the
+ *  humanizer's Beast Mode score are the same provider and both render
+ *  as "Ryne AI" — merging by display name keeps the most informative
+ *  entry (a genuine 0% score instead of a second "Unavailable" tile).
+ *  When both are scored, Reilaa's dedicated document check wins. */
+export function dedupeDetectorCards(scores: DetectorScore[]): DetectorScore[] {
+  const byName = new Map<string, DetectorScore>();
+  for (const s of scores) {
+    const key = detectorDisplayName(s.detector);
+    const prev = byName.get(key);
+    if (!prev ||
+        CARD_STATUS_RANK[s.status] > CARD_STATUS_RANK[prev.status] ||
+        (CARD_STATUS_RANK[s.status] === CARD_STATUS_RANK[prev.status] && s.detector === "REILAA")) {
+      byName.set(key, s);
+    }
+  }
+  return [...byName.values()];
+}
+
 const SMALL_WORDS = new Set(["of", "the", "and", "for", "in", "on", "at", "to", "a", "an"]);
 export function titleCase(s: string): string {
   return s.trim().split(/\s+/).map((w, i) =>
@@ -163,8 +188,9 @@ export async function generateDetectionReportPdf(
   const pub = (...p: string[]) => join(process.cwd(), "public", ...p);
   const embed = async (p: string) => { try { return await pdf.embedPng(await readFile(p)); } catch { return null; } };
   const dvLogo = await embed(pub("dvivid_logo.png"));
+  const cards = dedupeDetectorCards(input.scores);
   const logos = new Map<string, NonNullable<Awaited<ReturnType<typeof embed>>>>();
-  for (const s of input.scores) {
+  for (const s of cards) {
     if (!logos.has(s.detector)) logos.set(s.detector, await embed(pub("detector-logos", getDetectorLogoFile(s.detector))) as any);
   }
 
@@ -239,11 +265,11 @@ export async function generateDetectionReportPdf(
 
   // ---- score cards row(s) ----
   const GUTTER = 12, CARD_H = 88;
-  const perRow = Math.min(3, Math.max(1, input.scores.length));
+  const perRow = Math.min(3, Math.max(1, cards.length));
   const cardW = (maxW - GUTTER * (perRow - 1)) / perRow;
-  for (let row = 0; row * perRow < input.scores.length; row++) {
+  for (let row = 0; row * perRow < cards.length; row++) {
     need(CARD_H + 10);
-    input.scores.slice(row * perRow, row * perRow + perRow).forEach((s, i) => {
+    cards.slice(row * perRow, row * perRow + perRow).forEach((s, i) => {
       const x = MARGIN + i * (cardW + GUTTER), top = y;
       roundedBox(x, top - CARD_H, cardW, CARD_H, 6, rgb(1, 1, 1), BORDER, 0.75);
       const logo = logos.get(s.detector);

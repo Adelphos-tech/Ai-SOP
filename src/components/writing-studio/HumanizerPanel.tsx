@@ -258,6 +258,7 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
       const r = data.result as DocumentHumanizeResult;
       setResult(r); setEdited(null); setApplied(false); setView("humanized");
       const warnings = [
+        r.wordCountNotice ?? "",
         r.structureWarnings ? `Ryne changed the paragraph structure in ${r.structureWarnings} section(s) — those are shown as whole blocks.` : "",
         r.corruptionWarnings?.length
           ? `${r.corruptionWarnings.length} issue(s) to check: ${r.corruptionWarnings.map(w => `section ${w.sectionIndex + 1} — ${w.reason}${w.retried ? " (still present after one retry)" : ""}`).join("; ")}. Fix these passages before applying.`

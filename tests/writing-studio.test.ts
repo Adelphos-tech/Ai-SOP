@@ -389,7 +389,9 @@ async function main() {
     assert.equal(paras[0], "Introduction");
     assert.ok(paras.every(p => p === p.trim()));
     assert.equal(out.result.sections[1].rewritten[0], paras[1]); // sections carry the same cleaned text
-    assert.deepEqual(out.result.corruptionWarnings, []);
+    // The mock prefixes 12 words per paragraph — the 54-word body
+    // section grows >12% and is honestly flagged as expanded.
+    assert.deepEqual(out.result.corruptionWarnings.map(w => [w.kind, w.retried]), [["expansion", false]]);
   });
 
   await check("humanizer: corrupted section (chat leak) is retried once and the clean retry is used", async () => {
@@ -416,9 +418,13 @@ async function main() {
     assert.equal(out.kind, "OK");
     if (out.kind !== "OK") return;
     assert.equal(sent.length, 2); // first attempt + exactly one retry
-    assert.equal(out.result.corruptionWarnings.length, 1);
+    // The injected clause also grows the small section >12% — flagged
+    // as expansion alongside the surviving fact flip.
+    assert.equal(out.result.corruptionWarnings.length, 2);
     assert.equal(out.result.corruptionWarnings[0].retried, true);
     assert.match(out.result.corruptionWarnings[0].reason, /enrolled/);
+    assert.equal(out.result.corruptionWarnings[1].kind, "expansion");
+    assert.equal(out.result.corruptionWarnings[1].retried, true); // section-level flag — retry was for the flip
   });
 
   // ---------- section retention guard ----------

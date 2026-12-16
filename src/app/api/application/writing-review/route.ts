@@ -8,6 +8,7 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import {
+  getApplication,
   getDocument,
   listDocumentVersions,
   validateDocumentOwnership,
@@ -25,7 +26,7 @@ import {
   listDetectorDescriptors,
 } from "@/lib/writing-review/detectors";
 import { runDetection, RYNE_MAX_CHARS } from "@/lib/writing-review/detection";
-import { runRewrite } from "@/lib/writing-review/rewrite";
+import { runRewrite, regionalStyleForCountry } from "@/lib/writing-review/rewrite";
 import { runDocumentHumanize } from "@/lib/writing-review/document-humanizer";
 import { checkRewrite, isFixableFinding } from "@/lib/writing-review/fix-batch";
 import { normalizeRyneModel } from "@/lib/writing-review/ryne-models";
@@ -147,6 +148,8 @@ export async function POST(request: NextRequest) {
       if (!UUID_RE.test(operationId)) {
         return NextResponse.json({ error: "A valid operationId (UUID) is required." }, { status: 400 });
       }
+      const application = await getApplication(url.searchParams.get("applicationId")!).catch(() => null);
+      const regionalStyle = regionalStyleForCountry(application?.country);
       const out = await runDocumentHumanize({
         content: current.content,
         versionId: current.id,
@@ -159,6 +162,7 @@ export async function POST(request: NextRequest) {
           applicationId: url.searchParams.get("applicationId") ?? undefined,
           documentId: url.searchParams.get("documentId") ?? undefined,
         },
+        regionalStyle,
         signal: request.signal,
       });
       switch (out.kind) {
@@ -204,6 +208,9 @@ export async function POST(request: NextRequest) {
           documentId: url.searchParams.get("documentId") ?? undefined,
           versionId: current.id,
         },
+        regionalStyle: regionalStyleForCountry(
+          (await getApplication(url.searchParams.get("applicationId")!).catch(() => null))?.country,
+        ),
         signal: request.signal,
       });
       switch (out.kind) {

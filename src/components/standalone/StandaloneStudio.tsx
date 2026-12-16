@@ -298,9 +298,11 @@ export function StandaloneStudio() {
                       </span>
                     )}
                   </div>
-                  {(humanizeResult?.corruptionWarnings?.length ?? 0) > 0 && (
+                  {(humanizeResult?.wordCountNotice || (humanizeResult?.corruptionWarnings?.length ?? 0) > 0) && (
                     <Notice tone="warning">
-                      {humanizeResult!.corruptionWarnings.length} issue(s) to check: {humanizeResult!.corruptionWarnings.map((w: CorruptionWarning) => `section ${w.sectionIndex + 1} — ${w.reason}`).join("; ")}. Edit below before using.
+                      {humanizeResult?.wordCountNotice ? `${humanizeResult.wordCountNotice} ` : ""}
+                      {(humanizeResult?.corruptionWarnings?.length ?? 0) > 0 &&
+                        `${humanizeResult!.corruptionWarnings.length} issue(s) to check: ${humanizeResult!.corruptionWarnings.map((w: CorruptionWarning) => `section ${w.sectionIndex + 1} — ${w.reason}`).join("; ")}. Edit below before using.`}
                     </Notice>
                   )}
                   <textarea

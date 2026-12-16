@@ -11,7 +11,9 @@
 
 import { createHash } from "crypto";
 import { paidCallsEnabled } from "./detection";
-import { callRyneHumanizer, FATAL_HUMANIZER_CODES, type RewriteMode } from "./rewrite";
+import {
+  callRyneHumanizer, FATAL_HUMANIZER_CODES, neutralizeExclamations, type RewriteMode,
+} from "./rewrite";
 import {
   canonicalUnitsKey, getOperation, markUnknown, priceSpec, refundSpend, reserveSpend, settleSpend,
   type OperationRecord,
@@ -39,12 +41,18 @@ export interface HumanizedSection {
   aiScore?: number;
 }
 
-export type SectionIssueKind = "corruption" | "shrinkage" | "missing_facts";
+export type SectionIssueKind = "corruption" | "shrinkage" | "missing_facts" | "expansion";
 /** A section whose rewrite still shows a problem (after one retry, when it could be booked). */
 export interface CorruptionWarning { sectionIndex: number; kind: SectionIssueKind; reason: string; retried: boolean }
 
 /** A rewrite may shrink a section by at most 25%. */
 export const SECTION_SHRINK_MAX_SHARE = 0.25;
+/** A rewrite may grow a section by at most 12% — beyond that the
+ *  expanded draft could blow a word limit (observed +32% before Ryne
+ *  length controls were sent). Sections below 40 words are exempt:
+ *  a few added words on a tiny fragment never break a word limit. */
+export const SECTION_GROWTH_MAX_SHARE = 0.12;
+export const SECTION_EXPANSION_MIN_WORDS = 40;
 /** Dropping this many numbers / proper terms from a section counts as lost facts. */
 export const SECTION_MISSING_FACTS_MIN = 2;
 
@@ -55,6 +63,9 @@ export function sectionIssues(s: Pick<PlannedSection, "text" | "paragraphs" | "w
   const severe = severeCorruption(s.text, rewrite);
   if (severe) issues.push({ kind: "corruption", reason: severe });
   const words = countWords(rewrite), paragraphs = splitParagraphs(rewrite).length;
+  if (s.words >= SECTION_EXPANSION_MIN_WORDS && words > s.words * (1 + SECTION_GROWTH_MAX_SHARE)) {
+    issues.push({ kind: "expansion", reason: `the rewrite expanded the section from ${s.words} to ${words} words` });
+  }
   if (words < s.words * (1 - SECTION_SHRINK_MAX_SHARE)) {
     issues.push({ kind: "shrinkage", reason: `the rewrite shrank the section from ${s.words} to ${words} words` });
   } else if (s.paragraphs.length >= 2 && paragraphs <= s.paragraphs.length - 2) {
@@ -79,6 +90,9 @@ export interface DocumentHumanizeResult {
   estimatedCostUsd: number;
   structureWarnings: number;
   corruptionWarnings: CorruptionWarning[];
+  /** Set when the whole draft grew past the +12% guard — a clear
+   *  word-count delta notice so an oversized SOP never slips past. */
+  wordCountNotice?: string;
   /** Extra words billed by corruption retries (each booked as its own ledger operation). */
   retryBillableWords: number;
   /** Post-humanizer surgical proofreader — patches applied after the deterministic guards. */
@@ -101,6 +115,8 @@ export interface DocumentHumanizeOptions {
   operationId: string;
   actorId?: string | null;
   ids?: { studentId?: string; applicationId?: string; documentId?: string };
+  /** Target-country English variant for Ryne settings. */
+  regionalStyle?: string;
   signal?: AbortSignal;
   fetcher?: typeof fetch;
   limits?: SectionLimits;
@@ -122,7 +138,8 @@ function derivedOperationId(base: string, tag: string): string {
 }
 
 /** Provider output hygiene: collapsed spaces, trimmed lines, numeric inline LaTeX unwrapped. */
-const cleanParagraph = (p: string) => stripInlineLatexMath(collapseHorizontalWhitespace(p)).trim();
+const cleanParagraph = (p: string) =>
+  stripInlineLatexMath(collapseHorizontalWhitespace(neutralizeExclamations(p))).trim();
 
 export async function runDocumentHumanize(opts: DocumentHumanizeOptions): Promise<DocumentHumanizeOutcome> {
   if (opts.signal?.aborted) return { kind: "CANCELLED" };
@@ -213,7 +230,10 @@ export async function runDocumentHumanize(opts: DocumentHumanizeOptions): Promis
       }).catch(() => null);
       if (reservation?.kind !== "RESERVED") return null;
       const ev = reservation.events[0];
-      const call = await callRyneHumanizer({ text: s.text, mode, key, signal: callSignal, fetcher: opts.fetcher, timeoutMs: SECTION_TIMEOUT_MS });
+      const call = await callRyneHumanizer({
+        text: s.text, mode, key, regionalStyle: opts.regionalStyle,
+        signal: callSignal, fetcher: opts.fetcher, timeoutMs: SECTION_TIMEOUT_MS,
+      });
       if (!call.ok) { await markUnknown(ev.id, `RETRY_${call.code}`).catch(() => {}); return null; }
       if (!(await settleSpend(ev.id, { outcome: "OK_RETRY" }).catch(() => false))) await markUnknown(ev.id, "SETTLEMENT_FAILED").catch(() => {});
       retryBillableWords += s.words;
@@ -222,7 +242,10 @@ export async function runDocumentHumanize(opts: DocumentHumanizeOptions): Promis
     const worker = async () => {
       while (!failure && cursor < body.length) {
         const s = body[cursor++];
-        let call = await callRyneHumanizer({ text: s.text, mode, key, signal: callSignal, fetcher: opts.fetcher, timeoutMs: SECTION_TIMEOUT_MS });
+        let call = await callRyneHumanizer({
+          text: s.text, mode, key, regionalStyle: opts.regionalStyle,
+          signal: callSignal, fetcher: opts.fetcher, timeoutMs: SECTION_TIMEOUT_MS,
+        });
         if (!call.ok) {
           failure ??= call;
           if (FATAL_HUMANIZER_CODES.has(call.code)) internalAc.abort();
@@ -230,10 +253,12 @@ export async function runDocumentHumanize(opts: DocumentHumanizeOptions): Promis
         }
         billedWords += s.words;
         billedSections += 1;
-        // At most one retry per section; keep whichever attempt has fewer problems.
+        // At most one retry per section; keep whichever attempt has
+        // fewer problems. Expansion alone never triggers a paid retry —
+        // another same-settings call is likely to expand again.
         let issues = sectionIssues(s, call.content);
         let retried = false;
-        if (issues.length && !callSignal.aborted) {
+        if (issues.some(i => i.kind !== "expansion") && !callSignal.aborted) {
           const again = await retryOnce(s);
           if (again) {
             retried = true;
@@ -294,16 +319,22 @@ export async function runDocumentHumanize(opts: DocumentHumanizeOptions): Promis
     const proof = await proofreadBlocks({ originalText: opts.content, blocks: slots, signal: opts.signal, source: opts.proofreader });
     proof.blocks.forEach((b, i) => { if (b.text !== slots[i].text) slots[i].s.rewritten[slots[i].p] = b.text; });
     const content = sections.map(s => s.rewritten.join("\n\n")).join("\n\n");
+    const originalWords = countWords(opts.content);
+    const rewrittenWords = countWords(content);
+    const wordCountNotice = originalWords > 0 && rewrittenWords > Math.round(originalWords * (1 + SECTION_GROWTH_MAX_SHARE))
+      ? `The humanized draft is ${rewrittenWords.toLocaleString()} words — ${Math.round((rewrittenWords / originalWords - 1) * 100)}% over the ${originalWords.toLocaleString()}-word original. Trim it to fit the word limit before using.`
+      : undefined;
     return {
       kind: "OK",
       result: {
         mode, versionId: opts.versionId, content, sections,
-        originalWords: countWords(opts.content),
-        rewrittenWords: countWords(content),
+        originalWords,
+        rewrittenWords,
         billableWords: words,
         estimatedCostUsd: estimateDocumentCostUsd(words + retryBillableWords, mode),
         structureWarnings: sections.filter(s => s.structureChanged).length,
         corruptionWarnings: corruptionWarnings.sort((a, b) => a.sectionIndex - b.sectionIndex),
+        wordCountNotice,
         retryBillableWords,
         proofreadStatus: proof.status,
         proofreadPatchesApplied: proof.applied.length,
