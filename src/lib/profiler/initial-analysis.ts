@@ -21,7 +21,7 @@ import { emitEvent } from "@/lib/observability/events";
 import {
   analyzeFiles, synthesizeProfile, buildProfilerQuestions, sanitizeRequestedDocuments,
   profilerModel, profilerExtractModel, STAGE_A_BUDGET_MS, magicKind,
-  preflightProfilerFiles, type AnalyzeProgress, type FileResult,
+  preflightProfilerFiles, extractedCandidateName, type AnalyzeProgress, type FileResult,
 } from "./document-analysis";
 import { computeEnglishCalibration, type EnglishSubScores } from "./ielts-calibration";
 import {
@@ -89,6 +89,30 @@ export function pendingInitialUpload(profileId: string): PendingBatch | null {
   return pendingBatches.get(profileId) ?? null;
 }
 
+/**
+ * Stage A results persisted mid-run (both paths save fileResults after
+ * extraction). A retry can resume straight at Stage B — no upload buffers
+ * needed, so it survives restarts and the pending-batch TTL.
+ */
+function persistedStageAResults(rec: ProfilerRecord): FileResult[] | null {
+  const fr = rec?.profile?.fileResults;
+  if (!Array.isArray(fr) || !fr.length) return null;
+  return fr.some((f: any) => f?.status === "ok" && f?.extraction) ? (fr as FileResult[]) : null;
+}
+
+/** Backfill the placeholder shell name once Stage A knows the real one. */
+async function persistStageAResults(profileId: string, fileResults: FileResult[]): Promise<void> {
+  const cur = await getProfilerProfile(profileId);
+  if (!cur) return;
+  const candidateName = cur.candidateName === "Analyzing documents…"
+    ? extractedCandidateName(fileResults) ?? cur.candidateName
+    : cur.candidateName;
+  await updateProfilerProfile(profileId, {
+    candidateName,
+    profile: { ...(cur.profile ?? {}), fileResults },
+  }).catch(() => {});
+}
+
 // ---- per-profile serial queue ----
 const queues = new Map<string, Promise<unknown>>();
 
@@ -113,20 +137,31 @@ const plainError = (e: any): string => {
  * On success a fresh Link 2 token is issued; on failure the profile is parked
  * in "analysis_failed" (files stay in memory for retry).
  */
-async function runInitialAnalysis(profileId: string, files: InitialUploadFile[], client: OpenAI): Promise<void> {
+async function runInitialAnalysis(profileId: string, files: InitialUploadFile[], client: OpenAI, stageAResults?: FileResult[]): Promise<void> {
   const started = Date.now();
   const existing = await getProfilerProfile(profileId);
   if (!existing) return;
 
   // ---- Stage A: per-file extraction (concurrency 3, shared budget) ----
-  const stageAStart = Date.now();
-  const stageA = await analyzeFiles({
-    files: files.map((f) => ({ fileName: f.name, mime: f.mime, buffer: f.buffer })),
-    client, model: profilerExtractModel(),
-    signal: AbortSignal.timeout(STAGE_A_BUDGET_MS),
-  });
-  const stageAMs = Date.now() - stageAStart;
-  const fileResults: FileResult[] = stageA.results.map((r) => ({ ...r, uploadedBy: "student" }) as FileResult & { uploadedBy: "student" });
+  // A retry after a Stage B failure resumes from persisted fileResults —
+  // no paid re-extraction, no need for the in-memory upload buffers.
+  let stageAUsage = { inputTokens: 0, outputTokens: 0 };
+  let stageAMs = 0;
+  let fileResults: FileResult[];
+  if (stageAResults) {
+    fileResults = stageAResults;
+  } else {
+    const stageAStart = Date.now();
+    const stageA = await analyzeFiles({
+      files: files.map((f) => ({ fileName: f.name, mime: f.mime, buffer: f.buffer })),
+      client, model: profilerExtractModel(),
+      signal: AbortSignal.timeout(STAGE_A_BUDGET_MS),
+    });
+    stageAMs = Date.now() - stageAStart;
+    stageAUsage = stageA.usage;
+    fileResults = stageA.results.map((r) => ({ ...r, uploadedBy: "student" }) as FileResult & { uploadedBy: "student" });
+    await persistStageAResults(profileId, fileResults);
+  }
 
   // ---- Stage B: cross-document synthesis ----
   const stageBStart = Date.now();
@@ -182,7 +217,7 @@ async function runInitialAnalysis(profileId: string, files: InitialUploadFile[],
         requestedDocuments: sanitizeRequestedDocuments(stageB.synthesis.requestedDocuments),
         initialUpload: {
           ...(cur.initialUpload ?? {}), status: "analyzed",
-          fileCount: files.length, error: null, analyzedAt: new Date().toISOString(),
+          fileCount: fileResults.length, error: null, analyzedAt: new Date().toISOString(),
         } as InitialUploadData,
       },
     },
@@ -197,10 +232,10 @@ async function runInitialAnalysis(profileId: string, files: InitialUploadFile[],
   pendingBatches.delete(profileId);
   emitEvent("profiler_initial_analysis_complete", {
     profileId,
-    fileCount: files.length,
+    fileCount: fileResults.length,
     okFiles: fileResults.filter((f) => f.status === "ok").length,
-    inputTokens: stageA.usage.inputTokens + stageB.usage.inputTokens,
-    outputTokens: stageA.usage.outputTokens + stageB.usage.outputTokens,
+    inputTokens: stageAUsage.inputTokens + stageB.usage.inputTokens,
+    outputTokens: stageAUsage.outputTokens + stageB.usage.outputTokens,
     stageAMs, stageBMs, ms: Date.now() - started,
     extractModel: profilerExtractModel(),
     stage: "profilerInitialAnalysis",
@@ -253,15 +288,19 @@ export async function startInitialAnalysis(opts: {
  */
 export async function retryInitialAnalysis(profileId: string, client: OpenAI): Promise<"queued" | "running" | "expired"> {
   if (queues.has(profileId)) return "running";
+  const rec = await getProfilerProfile(profileId);
+  if (!rec) return "expired";
+  // Persisted Stage A results let us resume at Stage B with no buffers.
+  const persisted = persistedStageAResults(rec);
   const batch = pendingInitialUpload(profileId);
-  if (!batch) return "expired";
+  if (!persisted && !batch) return "expired";
   await patchAutopilot(profileId, (cur) => ({
     autopilotState: "analyzing_uploads",
     initialUpload: { ...(cur.initialUpload ?? { status: "awaiting" }), status: "analyzing", error: null },
   }));
   enqueue(profileId, async () => {
     try {
-      await runInitialAnalysis(profileId, batch.files, client);
+      await runInitialAnalysis(profileId, batch?.files ?? [], client, persisted ?? undefined);
     } catch (e: any) {
       await patchAutopilot(profileId, (cur) => ({
         autopilotState: "analysis_failed",
@@ -299,34 +338,43 @@ async function runCounselorAnalysis(
   targets: CounselorTargets,
   client: OpenAI,
   onProgress?: AnalyzeProgress,
+  stageAResults?: FileResult[],
 ): Promise<CounselorAnalysisOutcome> {
   const started = Date.now();
   const existing = await getProfilerProfile(profileId);
   if (!existing) return { ok: false, error: "Profile no longer exists.", code: "NOT_FOUND" };
 
   // ---- Stage A: per-file extraction (preflight skips hopeless files) ----
-  const { warnings, analyzable } = preflightProfilerFiles(
-    files.map((f, index) => ({ index, fileName: f.name, mime: f.mime, size: f.size, buffer: f.buffer })),
-  );
-  warnings.forEach((w) => onProgress?.({ type: "file_warning", fileName: w.fileName, warning: w.warning }));
-  const stageAStart = Date.now();
-  const stageA = await analyzeFiles({
-    files: analyzable.map((f) => ({ fileName: f.fileName, mime: f.mime, buffer: f.buffer })),
-    client, model: profilerExtractModel(),
-    signal: AbortSignal.timeout(STAGE_A_BUDGET_MS),
-    onProgress: (ev) => {
-      const orig = ev.index != null ? analyzable[ev.index]?.index ?? ev.index : ev.index;
-      onProgress?.({ ...ev, index: orig });
-    },
-  });
-  const stageAMs = Date.now() - stageAStart;
-  const fileResults: FileResult[] = [...warnings, ...stageA.results];
-
-  // Persist Stage A progress so a crash mid-Stage-B still leaves partial data.
-  {
-    const cur = await getProfilerProfile(profileId);
-    if (cur) await updateProfilerProfile(profileId, { profile: { ...(cur.profile ?? {}), fileResults } }).catch(() => {});
+  // A retry after a Stage B failure resumes from persisted fileResults —
+  // no paid re-extraction, no need for the in-memory upload buffers.
+  let stageAUsage = { inputTokens: 0, outputTokens: 0 };
+  let stageAMs = 0;
+  let fileResults: FileResult[];
+  if (stageAResults) {
+    fileResults = stageAResults;
+  } else {
+    const { warnings, analyzable } = preflightProfilerFiles(
+      files.map((f, index) => ({ index, fileName: f.name, mime: f.mime, size: f.size, buffer: f.buffer })),
+    );
+    warnings.forEach((w) => onProgress?.({ type: "file_warning", fileName: w.fileName, warning: w.warning }));
+    const stageAStart = Date.now();
+    const stageA = await analyzeFiles({
+      files: analyzable.map((f) => ({ fileName: f.fileName, mime: f.mime, buffer: f.buffer })),
+      client, model: profilerExtractModel(),
+      signal: AbortSignal.timeout(STAGE_A_BUDGET_MS),
+      onProgress: (ev) => {
+        const orig = ev.index != null ? analyzable[ev.index]?.index ?? ev.index : ev.index;
+        onProgress?.({ ...ev, index: orig });
+      },
+    });
+    stageAMs = Date.now() - stageAStart;
+    stageAUsage = stageA.usage;
+    fileResults = [...warnings, ...stageA.results];
   }
+
+  // Persist Stage A progress so a crash mid-Stage-B still leaves partial
+  // data (and a resumable retry); backfills the placeholder shell name.
+  await persistStageAResults(profileId, fileResults);
 
   // ---- Stage B: cross-document synthesis ----
   onProgress?.({ type: "synthesizing" });
@@ -344,7 +392,7 @@ async function runCounselorAnalysis(
       initialUpload: { ...(cur.initialUpload ?? { status: "awaiting" }), status: "failed", error },
     }));
     emitEvent("profiler_analyze_failed", {
-      profileId, fileCount: files.length,
+      profileId, fileCount: fileResults.length,
       okFiles: fileResults.filter((f) => f.status === "ok").length,
       code, ms: Date.now() - started, stage: "profilerAnalyze",
     });
@@ -390,7 +438,7 @@ async function runCounselorAnalysis(
         requestedDocuments: sanitizeRequestedDocuments(stageB.synthesis.requestedDocuments),
         initialUpload: {
           ...(cur.initialUpload ?? {}), source: "counselor", status: "analyzed",
-          fileCount: files.length, error: null, analyzedAt: new Date().toISOString(),
+          fileCount: fileResults.length, error: null, analyzedAt: new Date().toISOString(),
         } as InitialUploadData,
       },
     },
@@ -404,10 +452,10 @@ async function runCounselorAnalysis(
   emitEvent("profiler_analyze_complete", {
     profilerProfileId: profileId,
     consultantId: record.createdByConsultantId,
-    fileCount: files.length,
+    fileCount: fileResults.length,
     okFiles: fileResults.filter((f) => f.status === "ok").length,
-    inputTokens: stageA.usage.inputTokens + stageB.usage.inputTokens,
-    outputTokens: stageA.usage.outputTokens + stageB.usage.outputTokens,
+    inputTokens: stageAUsage.inputTokens + stageB.usage.inputTokens,
+    outputTokens: stageAUsage.outputTokens + stageB.usage.outputTokens,
     stageAMs, stageBMs,
     extractModel: profilerExtractModel(),
     stage: "profilerAnalyze",
@@ -437,7 +485,7 @@ export function startCounselorAnalysis(opts: {
         autopilotState: "analysis_failed",
         initialUpload: { ...(cur.initialUpload ?? { status: "awaiting" }), status: "failed", error: plainError(e) },
       })).catch(() => {});
-      emitEvent("profiler_analyze_failed", { profileId: opts.profileId, fileCount: opts.files.length, reason: String(e?.message ?? e).slice(0, 200), stage: "profilerAnalyze" });
+      // No emitEvent here — the route's outer catch emits profiler_analyze_failed.
       throw e;
     }
   });
@@ -446,20 +494,23 @@ export function startCounselorAnalysis(opts: {
 /** Retry a failed counselor-upload analysis using the in-memory batch. */
 export async function retryCounselorAnalysis(profileId: string, client: OpenAI): Promise<"queued" | "running" | "expired"> {
   if (queues.has(profileId)) return "running";
-  const batch = pendingInitialUpload(profileId);
-  if (!batch) return "expired";
   const rec = await getProfilerProfile(profileId);
   if (!rec) return "expired";
+  // Persisted Stage A results let us resume at Stage B with no buffers —
+  // retry works even after a restart or once the pending-batch TTL lapses.
+  const persisted = persistedStageAResults(rec);
+  const batch = pendingInitialUpload(profileId);
+  if (!persisted && !batch) return "expired";
   await patchAutopilot(profileId, (cur) => ({
     autopilotState: "analyzing_uploads",
     initialUpload: { ...(cur.initialUpload ?? { status: "awaiting" }), status: "analyzing", error: null },
   }));
   enqueue(profileId, async () => {
     try {
-      await runCounselorAnalysis(profileId, batch.files, {
+      await runCounselorAnalysis(profileId, batch?.files ?? [], {
         university: rec.targetUniversity, program: rec.targetProgram,
         universityDomain: rec.profile?.targetUniversityDomain, degreeLevel: rec.degreeLevel,
-      }, client);
+      }, client, undefined, persisted ?? undefined);
     } catch (e: any) {
       await patchAutopilot(profileId, (cur) => ({
         autopilotState: "analysis_failed",

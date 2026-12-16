@@ -37,7 +37,7 @@ const ANALYZE_CONCURRENCY = 3;
 const MAX_TEXT_CHARS = 60_000;
 /** Budgets keep the whole request inside nginx's 300s proxy timeout. */
 export const STAGE_A_BUDGET_MS = 200_000;
-export const STAGE_B_TIMEOUT_MS = 90_000;
+export const STAGE_B_TIMEOUT_MS = 180_000;
 const CALL_TIMEOUT_MS = 90_000;
 
 // ---------- types ----------
@@ -51,6 +51,8 @@ export type DocumentType = (typeof DOCUMENT_TYPES)[number];
 
 export interface FileExtraction {
   documentType: DocumentType;
+  /** Full name of the person the document belongs to, when printed on it. */
+  candidateName?: string | null;
   institutionOrIssuer?: string | null;
   summary: string;
   education: any[];
@@ -145,10 +147,11 @@ export const STAGE_A_SCHEMA = {
   strict: true,
   schema: {
     type: "object", additionalProperties: false,
-    required: ["documentType", "summary", "education", "workExperience", "projects",
+    required: ["documentType", "candidateName", "summary", "education", "workExperience", "projects",
       "testScores", "certifications", "achievements", "englishTest"],
     properties: {
       documentType: { type: "string", enum: [...DOCUMENT_TYPES] },
+      candidateName: NS,
       summary: { type: "string" },
       education: EDUCATION_ARRAY,
       workExperience: WORK_ARRAY,
@@ -297,6 +300,7 @@ Rules:
 - Fill every field; use null when the document doesn't show it. Set "source" to the file name.
 - englishTest: fill ONLY for English proficiency score reports — IELTS (0–9), TOEFL iBT on EITHER the new 1.0–6.0 scale or the legacy 0–120 scale, PTE Academic (10–90), Duolingo English Test (10–160), Cambridge (140–230), OET or CELPIP — with the exact numeric sub-scores shown. Never convert, rescale or invent scores.
 - For TOEFL put the report's printed scale in "scale" (e.g. "1-6" or "0-120"); for Duolingo put the Production sub-score in "production"; for a stated CEFR level (A1–C2) put it in "cefr".
+- candidateName: the full name of the person this document belongs to when it is printed on it (certificate/transcript header, resume, test report); null when not shown.
 - NEVER extract government or financial identifiers (passport numbers, Aadhaar, PAN, SSN, bank accounts) — omit them entirely.
 - summary: one sentence describing what this document is.`;
 
@@ -586,6 +590,28 @@ export async function analyzeFiles(opts: {
 }
 
 // ---------- Stage B: synthesis ----------
+
+/**
+ * Best-effort candidate name from Stage A extractions — identity-bearing
+ * documents (transcript, degree, marksheet) outrank resume/test reports.
+ * Lets a failed Stage B still show the applicant's real name.
+ */
+export function extractedCandidateName(results: FileResult[]): string | null {
+  const rank = (t: DocumentType | null): number =>
+    t === "TRANSCRIPT" || t === "DEGREE_CERTIFICATE" ? 0
+    : t === "MARKSHEET" ? 1
+    : t === "RESUME" ? 2
+    : t === "IELTS_OR_ENGLISH_TEST" || t === "OTHER_TEST_SCORE" ? 3
+    : 4;
+  let best: { rank: number; name: string } | null = null;
+  for (const r of results) {
+    const name = r.extraction?.candidateName?.trim();
+    if (r.status !== "ok" || !name) continue;
+    const k = rank(r.documentType);
+    if (!best || k < best.rank) best = { rank: k, name };
+  }
+  return best?.name ?? null;
+}
 
 export async function synthesizeProfile(opts: {
   fileResults: FileResult[];

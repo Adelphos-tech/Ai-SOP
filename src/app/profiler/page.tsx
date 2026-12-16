@@ -202,7 +202,7 @@ export default function ProfilerPage() {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
   const [search, setSearch] = useState("");
-  const [statusFilter, setStatusFilter] = useState<"" | "SUBMITTED" | "AWAITING_STUDENT" | "DRAFT" | "SOP_READY">("");
+  const [statusFilter, setStatusFilter] = useState<"" | "SUBMITTED" | "AWAITING_STUDENT" | "DRAFT" | "SOP_READY" | "FAILED">("");
 
   const [uploadOpen, setUploadOpen] = useState(false);
   const [newApplicantOpen, setNewApplicantOpen] = useState(false);
@@ -296,6 +296,11 @@ export default function ProfilerPage() {
     } catch { /* background tick — stay quiet */ }
   }, [search]);
   useVisibilityPolling((signal) => refreshProfiles(signal), { enabled: !running && view === "profiles" });
+
+  // "Failed" filters on the derived autopilot state (rows stay DRAFT in DB);
+  // every other chip filters on the stored status column.
+  const matchesStatusFilter = (p: ProfileRow) =>
+    !statusFilter || (statusFilter === "FAILED" ? p.autopilotState === "analysis_failed" : p.status === statusFilter);
 
   // Elapsed timer while analysis runs.
   useEffect(() => {
@@ -553,7 +558,7 @@ export default function ProfilerPage() {
         <input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search by candidate name…"
           className="w-72 px-3 py-2 border border-dvivid-border rounded-input text-sm focus:outline-none focus:shadow-focus" />
         <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="Filter by status">
-          {([["", "All"], ["SUBMITTED", "Submitted"], ["AWAITING_STUDENT", "Awaiting Student"], ["DRAFT", "Draft"], ["SOP_READY", "SOP Ready"]] as const).map(([v, label]) => {
+          {([["", "All"], ["SUBMITTED", "Submitted"], ["AWAITING_STUDENT", "Awaiting Student"], ["DRAFT", "Draft"], ["SOP_READY", "SOP Ready"], ["FAILED", "Failed"]] as const).map(([v, label]) => {
             const count = v ? profiles.filter(p => p.status === v).length : 0;
             const active = statusFilter === v;
             return (
@@ -583,8 +588,8 @@ export default function ProfilerPage() {
       <div className="bg-white border border-dvivid-border rounded-card shadow-card overflow-hidden">
         {loading ? <LoadingRows /> : loadError ? <ErrorState description={loadError} onRetry={() => load(search)} /> : !profiles.length ? (
           <EmptyState title="No profiles yet" description="Upload a candidate's documents to build their first Smart Profile." />
-        ) : statusFilter && !profiles.some(p => p.status === statusFilter) ? (
-          <EmptyState title={`No ${STATUS_LABEL[statusFilter]?.toLowerCase() ?? ""} profiles`} description="Profiles move here as students submit their questionnaires." />
+        ) : statusFilter && !profiles.some(matchesStatusFilter) ? (
+          <EmptyState title={`No ${statusFilter === "FAILED" ? "failed" : STATUS_LABEL[statusFilter]?.toLowerCase() ?? ""} profiles`} description="Profiles move here as students submit their questionnaires." />
         ) : (
           <table className="w-full text-sm">
             <thead>
@@ -599,7 +604,7 @@ export default function ProfilerPage() {
               </tr>
             </thead>
             <tbody>
-              {profiles.filter(p => !statusFilter || p.status === statusFilter).map(p => (
+              {profiles.filter(matchesStatusFilter).map(p => (
                 <tr key={p.id} className="border-b border-dvivid-border-light last:border-0 hover:bg-dvivid-surface-alt/50">
                   <td className="px-4 py-3 font-medium text-dvivid-text-primary">{p.candidateName}</td>
                   <td className="px-4 py-3 text-dvivid-text-secondary">{p.targetProgram ?? "—"}</td>

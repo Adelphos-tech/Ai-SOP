@@ -150,17 +150,19 @@ async function main() {
     assert.equal(rec!.profile.fileResults[0].status, "ok");
   });
 
-  await check("retry-analysis on counselor-source batch → 202 → profile fills + back to draft", async () => {
-    // reuse the failed profile from the previous test
+  await check("retry-analysis on counselor-source batch → 202 → resumes at Stage B, profile fills + back to draft", async () => {
+    // reuse the failed profile from the previous test — its Stage A
+    // fileResults were persisted, so retry must NOT re-run extraction.
     const rows = await listProfilerProfiles();
     const failed = rows.find(r => r.candidateName === "Analyzing documents…");
     assert.ok(failed);
     let call = 0;
-    client.responses = { create: async () => ok(++call === 1 ? EXTRACTION : synthesis("Recovered Candidate")) };
+    client.responses = { create: async () => { call++; return ok(synthesis("Recovered Candidate")); } };
     const res = await retryAnalysis(req(`/api/profiler/profiles/${failed.id}/retry-analysis`, authed({ method: "POST" })), idp(failed.id));
     assert.equal(res.status, 202);
     await waitForInitialAnalysis(failed.id);
     const rec = (await getProfilerProfile(failed.id))!;
+    assert.equal(call, 1, "Stage B only — persisted Stage A results skipped re-extraction");
     assert.equal(rec.candidateName, "Recovered Candidate");
     assert.equal(autopilotStateFor(rec), "draft");
     assert.equal(readAutopilot(rec).initialUpload?.status, "analyzed");
