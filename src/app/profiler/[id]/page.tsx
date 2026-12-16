@@ -220,6 +220,15 @@ export default function ProfilerDetailPage() {
       }
       return;
     }
+    if (curAp === "analyzing_uploads" && freshAp === "analyzing_uploads") {
+      // Same run still in flight — sync only progress + timing fields.
+      const progKey = (p: any) => JSON.stringify(p?.profile?.autopilot?.initialUpload?.progress ?? null)
+        + (p?.profile?.autopilot?.initialUpload?.analysisStartedAt ?? "");
+      if (progKey(cur.rec) !== progKey(fresh)) {
+        setRec((r: any) => r ? { ...r, profile: { ...(r.profile ?? {}), autopilot: fresh.profile?.autopilot } } : r);
+      }
+      return;
+    }
     if (cur.rec?.status === "AWAITING_STUDENT" && fresh.status === "SUBMITTED") {
       if (!cur.dirty && !cur.sopDirty) {
         pendingFresh.current = null;
@@ -245,8 +254,13 @@ export default function ProfilerDetailPage() {
       setRec((r: any) => r ? { ...r, answers: fresh.answers, profile: { ...(r.profile ?? {}), autopilot: fresh.profile?.autopilot } } : r);
     }
   }, {
-    enabled: rec?.status === "AWAITING_STUDENT"
+    // Poll fast while an analysis run is in flight (progress ticks live in
+    // initialUpload.progress) — counselor uploads stay DRAFT, so this is the
+    // only way the rail ever updates for them.
+    enabled: (!!rec && autopilotStateFor(rec) === "analyzing_uploads")
+      || rec?.status === "AWAITING_STUDENT"
       || (rec?.profile?.autopilot?.requestedDocuments ?? []).some((d: any) => d?.status === "processing"),
+    intervalMs: rec && autopilotStateFor(rec) === "analyzing_uploads" ? 4_000 : undefined,
   });
 
   // Apply ONLY the intake fields from a detected submission — local

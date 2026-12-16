@@ -20,6 +20,10 @@ export interface InitialUploadData {
   analyzedAt?: string | null;
   /** Plain-English reason when status is "failed". */
   error?: string | null;
+  /** When the current analysis run started — drives the elapsed display. */
+  analysisStartedAt?: string | null;
+  /** Live progress persisted while a run is in flight (null once finished). */
+  progress?: { phase: "reading" | "synthesizing"; filesDone: number; filesTotal: number } | null;
 }
 export type GapStatusValue =
   | "resolved_by_answer" | "needs_followup" | "needs_document"

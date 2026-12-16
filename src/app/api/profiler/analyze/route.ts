@@ -99,6 +99,8 @@ export async function POST(request: NextRequest) {
             status: "analyzing", source: "counselor", fileCount: files.length,
             files: files.map((f) => ({ name: f.fileName.slice(0, 120), size: f.size })),
             submittedAt: new Date().toISOString(),
+            analysisStartedAt: new Date().toISOString(),
+            progress: { phase: "reading", filesDone: 0, filesTotal: files.length },
           },
         },
       },

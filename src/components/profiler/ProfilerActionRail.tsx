@@ -1,5 +1,6 @@
 "use client";
 
+import { useEffect, useState } from "react";
 import { FileText, Loader2, UploadCloud, User } from "lucide-react";
 import { PrimaryButton, SecondaryButton } from "@/components/ui";
 import {
@@ -80,6 +81,39 @@ function StudentPhoneInput({ send }: { send: SendControls }) {
 
 const secondaryRowBtn = "px-2.5 py-1.5 border border-dvivid-border rounded text-[11px] font-medium text-dvivid-text-secondary hover:border-dvivid-primary hover:text-dvivid-primary disabled:opacity-50";
 
+const fmtElapsed = (sec: number) => `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`;
+
+/** Live analysis progress — bar + step label + ticking elapsed timer. */
+function AnalysisProgressLine({ initialUpload }: { initialUpload: InitialUploadData | undefined }) {
+  const [, tick] = useState(0);
+  useEffect(() => {
+    const t = setInterval(() => tick((n) => n + 1), 1_000);
+    return () => clearInterval(t);
+  }, []);
+  const prog = initialUpload?.progress;
+  const startIso = initialUpload?.analysisStartedAt ?? initialUpload?.submittedAt;
+  const secs = startIso ? Math.max(0, Math.floor((Date.now() - Date.parse(startIso)) / 1000)) : null;
+  const pct = prog && prog.filesTotal ? Math.round((prog.filesDone / prog.filesTotal) * 100) : null;
+  return (
+    <div className="mt-3">
+      {pct != null && (
+        <div className="h-1.5 w-full rounded-full bg-dvivid-surface-alt overflow-hidden" role="progressbar"
+          aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
+          <div className={`h-full rounded-full bg-dvivid-primary ${pct < 100 ? "transition-all duration-700" : ""}`} style={{ width: `${pct}%` }} />
+        </div>
+      )}
+      <p className="mt-1.5 text-[11px] text-dvivid-text-muted">
+        {prog?.phase === "synthesizing"
+          ? "Step 2 of 2 — writing the profile summary"
+          : prog
+            ? `Step 1 of 2 — reading documents (${prog.filesDone}/${prog.filesTotal})`
+            : "Reading documents…"}
+        {secs != null && <span className="tabular-nums"> · {fmtElapsed(secs)} elapsed</span>}
+      </p>
+    </div>
+  );
+}
+
 // ---------- card 1: primary next action ----------
 
 function NextActionCard(props: {
@@ -143,13 +177,19 @@ function NextActionCard(props: {
     </>);
   } else if (state === "analyzing_uploads") {
     const n = props.initialUpload?.fileCount ?? 0;
-    title = `AI Analyzing ${n} Document${n === 1 ? "" : "s"}…`;
-    subtitle = "Reading the documents and preparing the questionnaire — this page updates automatically when it finishes.";
-    body = (
+    const prog = props.initialUpload?.progress;
+    const synthesizing = prog?.phase === "synthesizing";
+    title = synthesizing ? "Writing the Profile Summary…" : `AI Analyzing ${n} Document${n === 1 ? "" : "s"}…`;
+    subtitle = synthesizing
+      ? "All documents read — the AI is merging them into the profile and preparing the questionnaire. This page updates automatically."
+      : "Reading the documents and preparing the questionnaire — this page updates automatically when it finishes.";
+    body = (<>
+      <AnalysisProgressLine initialUpload={props.initialUpload} />
       <PrimaryButton disabled className="mt-3 w-full inline-flex items-center justify-center gap-2">
-        <Loader2 className="h-4 w-4 animate-spin" /> AI Analyzing Documents…
+        <Loader2 className="h-4 w-4 animate-spin" />
+        {synthesizing ? "Synthesizing Profile…" : "AI Analyzing Documents…"}
       </PrimaryButton>
-    );
+    </>);
   } else if (state === "analysis_failed") {
     title = "Document Analysis Failed";
     subtitle = `${props.initialUpload?.error || "The AI couldn't finish reading the documents."} The files are safe — retry once, or upload them yourself.`;

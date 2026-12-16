@@ -100,6 +100,29 @@ function persistedStageAResults(rec: ProfilerRecord): FileResult[] | null {
   return fr.some((f: any) => f?.status === "ok" && f?.extraction) ? (fr as FileResult[]) : null;
 }
 
+/**
+ * Persist live progress into initialUpload so the profile page (30s poll)
+ * can show "Read 9 of 15 documents…" / "Writing the profile summary…".
+ * Writes at most every ~1.5s — a single-row UPDATE each, best-effort.
+ */
+function progressPersister(profileId: string, filesTotal: number): AnalyzeProgress {
+  let done = 0;
+  let lastWrite = 0;
+  return (ev) => {
+    if (ev.type === "file_done" || ev.type === "file_warning") done++;
+    else if (ev.type !== "synthesizing") return;
+    const now = Date.now();
+    if (ev.type !== "synthesizing" && now - lastWrite < 1500 && done < filesTotal) return;
+    lastWrite = now;
+    const progress = ev.type === "synthesizing"
+      ? { phase: "synthesizing" as const, filesDone: filesTotal, filesTotal }
+      : { phase: "reading" as const, filesDone: done, filesTotal };
+    patchAutopilot(profileId, (cur) => ({
+      initialUpload: { ...(cur.initialUpload ?? { status: "awaiting" }), progress },
+    })).catch(() => {});
+  };
+}
+
 /** Backfill the placeholder shell name once Stage A knows the real one. */
 async function persistStageAResults(profileId: string, fileResults: FileResult[]): Promise<void> {
   const cur = await getProfilerProfile(profileId);
@@ -151,15 +174,18 @@ async function runInitialAnalysis(profileId: string, files: InitialUploadFile[],
   if (stageAResults) {
     fileResults = stageAResults;
   } else {
+    const persistProgress = progressPersister(profileId, files.length);
     const stageAStart = Date.now();
     const stageA = await analyzeFiles({
       files: files.map((f) => ({ fileName: f.name, mime: f.mime, buffer: f.buffer })),
       client, model: profilerExtractModel(),
       signal: AbortSignal.timeout(STAGE_A_BUDGET_MS),
+      onProgress: persistProgress,
     });
     stageAMs = Date.now() - stageAStart;
     stageAUsage = stageA.usage;
     fileResults = stageA.results.map((r) => ({ ...r, uploadedBy: "student" }) as FileResult & { uploadedBy: "student" });
+    persistProgress({ type: "synthesizing" });
     await persistStageAResults(profileId, fileResults);
   }
 
@@ -218,6 +244,7 @@ async function runInitialAnalysis(profileId: string, files: InitialUploadFile[],
         initialUpload: {
           ...(cur.initialUpload ?? {}), status: "analyzed",
           fileCount: fileResults.length, error: null, analyzedAt: new Date().toISOString(),
+          progress: null,
         } as InitialUploadData,
       },
     },
@@ -267,6 +294,8 @@ export async function startInitialAnalysis(opts: {
       status: "analyzing", source: "student", fileCount: files.length,
       files: files.map((f) => ({ name: f.name.slice(0, 120), size: f.size })),
       submittedAt: new Date().toISOString(), error: null,
+      analysisStartedAt: new Date().toISOString(),
+      progress: { phase: "reading", filesDone: 0, filesTotal: files.length },
     },
   }));
   enqueue(profileId, async () => {
@@ -294,9 +323,16 @@ export async function retryInitialAnalysis(profileId: string, client: OpenAI): P
   const persisted = persistedStageAResults(rec);
   const batch = pendingInitialUpload(profileId);
   if (!persisted && !batch) return "expired";
+  const total = persisted?.length ?? batch?.files.length ?? 0;
   await patchAutopilot(profileId, (cur) => ({
     autopilotState: "analyzing_uploads",
-    initialUpload: { ...(cur.initialUpload ?? { status: "awaiting" }), status: "analyzing", error: null },
+    initialUpload: {
+      ...(cur.initialUpload ?? { status: "awaiting" }), status: "analyzing", error: null,
+      analysisStartedAt: new Date().toISOString(),
+      progress: persisted
+        ? { phase: "synthesizing" as const, filesDone: total, filesTotal: total }
+        : { phase: "reading" as const, filesDone: 0, filesTotal: total },
+    },
   }));
   enqueue(profileId, async () => {
     try {
@@ -350,8 +386,10 @@ async function runCounselorAnalysis(
   let stageAUsage = { inputTokens: 0, outputTokens: 0 };
   let stageAMs = 0;
   let fileResults: FileResult[];
+  const persistProgress = progressPersister(profileId, files.length || stageAResults?.length || 0);
   if (stageAResults) {
     fileResults = stageAResults;
+    persistProgress({ type: "synthesizing" });
   } else {
     const { warnings, analyzable } = preflightProfilerFiles(
       files.map((f, index) => ({ index, fileName: f.name, mime: f.mime, size: f.size, buffer: f.buffer })),
@@ -363,6 +401,7 @@ async function runCounselorAnalysis(
       client, model: profilerExtractModel(),
       signal: AbortSignal.timeout(STAGE_A_BUDGET_MS),
       onProgress: (ev) => {
+        persistProgress(ev);
         const orig = ev.index != null ? analyzable[ev.index]?.index ?? ev.index : ev.index;
         onProgress?.({ ...ev, index: orig });
       },
@@ -377,6 +416,7 @@ async function runCounselorAnalysis(
   await persistStageAResults(profileId, fileResults);
 
   // ---- Stage B: cross-document synthesis ----
+  persistProgress({ type: "synthesizing" });
   onProgress?.({ type: "synthesizing" });
   const stageBStart = Date.now();
   const stageB = await synthesizeProfile({
@@ -439,6 +479,7 @@ async function runCounselorAnalysis(
         initialUpload: {
           ...(cur.initialUpload ?? {}), source: "counselor", status: "analyzed",
           fileCount: fileResults.length, error: null, analyzedAt: new Date().toISOString(),
+          progress: null,
         } as InitialUploadData,
       },
     },
@@ -501,9 +542,16 @@ export async function retryCounselorAnalysis(profileId: string, client: OpenAI):
   const persisted = persistedStageAResults(rec);
   const batch = pendingInitialUpload(profileId);
   if (!persisted && !batch) return "expired";
+  const total = persisted?.length ?? batch?.files.length ?? 0;
   await patchAutopilot(profileId, (cur) => ({
     autopilotState: "analyzing_uploads",
-    initialUpload: { ...(cur.initialUpload ?? { status: "awaiting" }), status: "analyzing", error: null },
+    initialUpload: {
+      ...(cur.initialUpload ?? { status: "awaiting" }), status: "analyzing", error: null,
+      analysisStartedAt: new Date().toISOString(),
+      progress: persisted
+        ? { phase: "synthesizing" as const, filesDone: total, filesTotal: total }
+        : { phase: "reading" as const, filesDone: 0, filesTotal: total },
+    },
   }));
   enqueue(profileId, async () => {
     try {
