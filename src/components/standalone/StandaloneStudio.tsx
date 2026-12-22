@@ -30,8 +30,27 @@ const FALLBACK_MODELS: RyneModelSpec[] = [
   { id: "balanced", label: "Balanced", pricePer1kUsd: 0.08 },
 ];
 
-const HISTORY_KEY = "standalone-detection-runs";
-const MAX_HISTORY = 12;
+/** Applicant the current draft belongs to — drives grouping + the
+ *  applicant_key every saved version is filed under. */
+interface ApplicantLink {
+  kind: "external" | "student" | "profiler";
+  id?: string;
+  name: string;
+}
+
+interface RunListItem {
+  id: string;
+  applicantKey: string;
+  applicantName: string;
+  targetUniversity: string | null;
+  program: string | null;
+  versionNumber: number;
+  ryneMode: string;
+  humanizedWordCount: number;
+  detectionScores: DetectorScore[] | null;
+  hasQaAudit: boolean;
+  updatedAt: string;
+}
 
 const countWords = (t: string) => t.trim().split(/\s+/).filter(Boolean).length;
 const countSentences = (t: string) => t.split(/[.!?]+/).map(s => s.trim()).filter(Boolean).length;
@@ -116,8 +135,22 @@ export function StandaloneStudio() {
   const [checking, setChecking] = useState(false);
   const [report, setReport] = useState<any | null>(null);
   const [reportError, setReportError] = useState("");
-  const [history, setHistory] = useState<any[]>([]);
+
+  // applicant + persistent DB-backed run history (replaces the
+  // browser-only detection history — paid rewrites are never lost)
+  const [applicant, setApplicant] = useState<ApplicantLink>({ kind: "external", name: "" });
+  const [applicantOpen, setApplicantOpen] = useState(false);
+  const [applicantQ, setApplicantQ] = useState("");
+  const [applicantHits, setApplicantHits] = useState<{ students: any[]; profiles: any[] }>({ students: [], profiles: [] });
+  const [activeRun, setActiveRun] = useState<{ id: string; versionNumber: number } | null>(null);
+  const [saveState, setSaveState] = useState<"idle" | "saving" | "saved" | "error">("idle");
+  const [runs, setRuns] = useState<RunListItem[]>([]);
+  const [historyQ, setHistoryQ] = useState("");
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [openGroups, setOpenGroups] = useState<Set<string>>(new Set());
+  const [runBusy, setRunBusy] = useState<string | null>(null);
+  const lastSavedText = useRef("");
+  const patchChain = useRef<Promise<void>>(Promise.resolve());
 
   // QA advisor
   const [audit, setAudit] = useState<(QaAudit & { text: string }) | null>(null);
@@ -140,13 +173,30 @@ export function StandaloneStudio() {
         setSelected((d.detectionConfig?.runnable ?? []).slice(0, d.detectionConfig?.maxDetectorsPerRun ?? 3));
       })
       .catch(e => setConfigError(e?.message || "Could not load configuration"));
-    try { setHistory(JSON.parse(localStorage.getItem(HISTORY_KEY) ?? "[]")); } catch { /* corrupt history ignored */ }
+    refreshRuns();
+    // Reload the exact saved document when shared/refreshed via ?run=<id>.
+    const runId = new URLSearchParams(window.location.search).get("run");
+    if (runId) void hydrateRun(runId);
     // Smart Profiler handoff — a generated SOP sent here pre-fills the input once.
     try {
       const prefill = sessionStorage.getItem("profiler_sop_draft");
       if (prefill?.trim()) { setInput(prefill); sessionStorage.removeItem("profiler_sop_draft"); }
     } catch { /* storage unavailable */ }
   }, []);
+
+  // Applicant picker — debounced search across students + profiler profiles.
+  useEffect(() => {
+    if (!applicantOpen) return;
+    const t = setTimeout(async () => {
+      const q = applicantQ.trim();
+      const [s, p] = await Promise.all([
+        fetch(`/api/application/student?q=${encodeURIComponent(q)}&limit=8`).then(r => r.json()).catch(() => ({})),
+        fetch(`/api/profiler/profiles?q=${encodeURIComponent(q)}`).then(r => r.json()).catch(() => ({})),
+      ]);
+      setApplicantHits({ students: s.students ?? [], profiles: (p.profiles ?? []).slice(0, 8) });
+    }, 250);
+    return () => clearTimeout(t);
+  }, [applicantQ, applicantOpen]);
 
   // Default mode: recommended model for long drafts unless the user picked one.
   const recommended = models.find(m => m.recommended)?.id ?? "titan";
@@ -179,6 +229,7 @@ export function StandaloneStudio() {
    *  draft whose untouched paragraphs are copied verbatim from the
    *  original. Either way the workspace lands on Humanized (Active). */
   function applySelective(i: number, newPara: string) {
+    const hadHumanized = humanized != null;
     const base = (editableRef.current || input).split(/\n{2,}/);
     const next = [...base];
     if (i < next.length) next[i] = newPara; else next.push(newPara);
@@ -190,6 +241,12 @@ export function StandaloneStudio() {
     setDocView("humanized");
     setFullTextEdit(false);
     setAudit(null); // findings describe the pre-splice text — re-audit
+    // First selective pass from Original creates the run (detection/QA
+    // carried — they still describe this doc); later splices PATCH via
+    // the editableText watcher once activeRun lands.
+    if (!hadHumanized && !activeRun && !runCreating.current) {
+      void persistNewRun("selective", input, joined, true);
+    }
   }
 
   const resetWorkspace = () => {
@@ -197,6 +254,124 @@ export function StandaloneStudio() {
     setLocked(new Set()); setHighlightPara(null); setFullTextEdit(false);
     editableRef.current = "";
   };
+
+  // ---------- persistent run history (DB) ----------
+
+  const applicantPayload = () => ({
+    studentId: applicant.kind === "student" ? applicant.id : undefined,
+    profilerProfileId: applicant.kind === "profiler" ? applicant.id : undefined,
+    applicantName: applicant.name.trim() || "Untitled Applicant",
+    targetUniversity: ctxUniversity.trim() || undefined,
+    program: ctxProgram.trim() || undefined,
+    country: ft.country || undefined,
+  });
+
+  async function refreshRuns(q = historyQ) {
+    const r = await fetch(`/api/humanizer/history${q.trim() ? `?q=${encodeURIComponent(q.trim())}` : ""}`);
+    const d = await r.json().catch(() => ({}));
+    if (r.ok) setRuns(d.runs ?? []);
+  }
+
+  /** Serialized PATCH queue — detection/QA/text saves never race; a
+   *  later field always lands after the earlier one. */
+  function queuePatch(patch: Record<string, any>) {
+    const id = activeRun?.id;
+    if (!id) return;
+    patchChain.current = patchChain.current.then(async () => {
+      setSaveState("saving");
+      try {
+        const res = await fetch(`/api/humanizer/history/${id}`, {
+          method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(patch),
+        });
+        setSaveState(res.ok ? "saved" : "error");
+        if (res.ok) void refreshRuns();
+      } catch { setSaveState("error"); }
+    }).catch(() => { /* keep the chain alive after a failed save */ });
+  }
+
+  /** New version (v1, v2, v3…) under the current applicant — called
+   *  on every completed full humanize and the first selective pass.
+   *  `includeReports` carries live detection/QA only when they still
+   *  describe this exact draft (never onto a fresh full rewrite). */
+  const runCreating = useRef(false);
+  async function persistNewRun(ryneMode: string, orig: string, hum: string, includeReports = false) {
+    runCreating.current = true;
+    setSaveState("saving");
+    try {
+      const res = await fetch("/api/humanizer/history", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...applicantPayload(), ryneMode, fineTune: ft,
+          originalText: orig, humanizedText: hum,
+          detectionReport: includeReports ? report ?? undefined : undefined,
+          qaAudit: includeReports ? audit ?? undefined : undefined,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.run) throw new Error(data.error || "Save failed");
+      setActiveRun({ id: data.run.id, versionNumber: data.run.versionNumber });
+      lastSavedText.current = hum;
+      setSaveState("saved");
+      window.history.replaceState(null, "", `/humanizer?run=${data.run.id}`);
+      void refreshRuns();
+    } catch { setSaveState("error"); }
+    finally { runCreating.current = false; }
+  }
+
+  /** Load a saved run back into the workspace — text, detection
+   *  highlights and QA audit all restore from the DB row. */
+  async function hydrateRun(id: string): Promise<boolean> {
+    const res = await fetch(`/api/humanizer/history/${id}`);
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok || !d.run) return false;
+    const run = d.run;
+    setApplicant(
+      run.studentId ? { kind: "student", id: run.studentId, name: run.applicantName }
+        : run.profilerProfileId ? { kind: "profiler", id: run.profilerProfileId, name: run.applicantName }
+        : { kind: "external", name: run.applicantName === "Untitled Applicant" ? "" : run.applicantName });
+    setCtxUniversity(run.targetUniversity ?? "");
+    setCtxProgram(run.program ?? "");
+    setFt(f => ({ ...f, ...(run.fineTune ?? {}), country: run.country ?? (run.fineTune?.country ?? f.country) }));
+    setInput(run.originalText);
+    setHumanized(run.humanizedText);
+    setHumanizeResult(null);
+    setEditableText(run.humanizedText);
+    editableRef.current = run.humanizedText;
+    lastSavedText.current = run.humanizedText;
+    setDocView("humanized");
+    setCheckTarget("humanized");
+    setLocked(new Set());
+    setFullTextEdit(false);
+    setReport(run.detectionReport ?? null);
+    setAudit(run.qaAudit ? { ...run.qaAudit, text: run.humanizedText } : null);
+    setActiveRun({ id: run.id, versionNumber: run.versionNumber });
+    setSaveState("saved");
+    window.history.replaceState(null, "", `/humanizer?run=${run.id}`);
+    return true;
+  }
+
+  function newDraft() {
+    resetWorkspace();
+    setInput(""); setEditableText("");
+    setActiveRun(null); setSaveState("idle");
+    lastSavedText.current = "";
+    window.history.replaceState(null, "", "/humanizer");
+  }
+
+  // Debounced auto-save of the live humanized text — manual edits,
+  // selective splices and batch re-humanizes all funnel through
+  // editableText, so one watcher covers them all.
+  useEffect(() => {
+    if (!activeRun) return;
+    const t = editableText;
+    if (!t || t === lastSavedText.current) return;
+    const tm = setTimeout(() => {
+      if (t === lastSavedText.current) return;
+      queuePatch({ humanizedText: t });
+      lastSavedText.current = t; // assume-success to avoid thrash; a failed patch retries on next change
+    }, 900);
+    return () => clearTimeout(tm);
+  }, [editableText, activeRun?.id]);
 
   async function onUpload(e: React.ChangeEvent<HTMLInputElement>) {
     const f = e.target.files?.[0];
@@ -235,9 +410,13 @@ export function StandaloneStudio() {
       setHumanized(data.result.content);
       setHumanizeResult(data.result);
       setEditableText(data.result.content);
+      editableRef.current = data.result.content;
       setCheckTarget("humanized");
       setDocView("humanized");
       setReport(null); setAudit(null); setLocked(new Set());
+      // Every paid pass becomes the next version under this applicant —
+      // re-running on an open run creates v(N+1), never overwrites.
+      void persistNewRun(data.result.mode ?? mode, input, data.result.content);
     } catch (e: any) {
       setError(e?.message || "Humanization failed");
     } finally {
@@ -264,13 +443,9 @@ export function StandaloneStudio() {
       });
       const data = await res.json();
       if (!res.ok && !data.detection) throw new Error(data.error || "Check failed");
-      setReport({ ...data.detection, detectors: selected, text: checkedText });
-      if (data.detection) {
-        const entry = { id: crypto.randomUUID(), checkedAt: data.detection.checkedAt, detectors: selected, scores: data.detection.scores, target: checkTarget, words: countWords(checkedText) };
-        const next = [entry, ...history].slice(0, MAX_HISTORY);
-        setHistory(next);
-        try { localStorage.setItem(HISTORY_KEY, JSON.stringify(next)); } catch { /* storage full — history skipped */ }
-      }
+      const full = { ...data.detection, detectors: selected, text: checkedText };
+      setReport(full);
+      if (data.detection) queuePatch({ detectionReport: full });
       if (!res.ok) setReportError(data.error || "Check failed");
       else if (data.notice) setReportError(data.notice);
     } catch (e: any) {
@@ -302,6 +477,7 @@ export function StandaloneStudio() {
       const data = await res.json().catch(() => ({}));
       if (!res.ok) { setAuditError(data.error || "The QA check failed — try again."); return; }
       setAudit({ ...data, text: auditText });
+      queuePatch({ qaAudit: data });
     } catch {
       setAuditError("Network error — the audit could not be completed.");
     } finally {
@@ -359,6 +535,61 @@ export function StandaloneStudio() {
     const pm = action === "rehumanize_titan" ? "titan" : action === "rehumanize_apex" ? "apex" : "balanced";
     return n + (countWords(paras[i] ?? "") / 1000) * (models.find(m => m.id === pm)?.pricePer1kUsd ?? 0.5);
   }, 0);
+
+  // ---------- history panel row actions ----------
+  async function fetchRun(id: string) {
+    const res = await fetch(`/api/humanizer/history/${id}`);
+    const d = await res.json().catch(() => ({}));
+    return res.ok ? d.run : null;
+  }
+  async function openRun(id: string) {
+    setRunBusy(id);
+    try { await hydrateRun(id); } finally { setRunBusy(null); }
+  }
+  async function downloadRunDocx(item: RunListItem) {
+    setRunBusy(item.id);
+    try {
+      const run = await fetchRun(item.id);
+      if (!run) return;
+      const res = await fetch("/api/standalone-studio/export", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: run.humanizedText, format: "docx", title: "Humanizer & AI Check" }),
+      });
+      if (res.ok) download(await res.blob(), `${item.applicantName.replace(/\s+/g, "-")}-v${item.versionNumber}.docx`);
+    } finally { setRunBusy(null); }
+  }
+  async function downloadRunPdf(item: RunListItem) {
+    setRunBusy(item.id);
+    try {
+      const run = await fetchRun(item.id);
+      if (!run?.detectionReport) return;
+      const res = await fetch("/api/standalone-studio/report-pdf", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: run.humanizedText, detection: run.detectionReport, title: item.applicantName }),
+      });
+      if (res.ok) download(await res.blob(), `${item.applicantName.replace(/\s+/g, "-")}-v${item.versionNumber}-ai-report.pdf`);
+    } finally { setRunBusy(null); }
+  }
+  async function deleteRunById(item: RunListItem) {
+    if (!window.confirm(`Delete v${item.versionNumber} of "${item.applicantName}"? This cannot be undone.`)) return;
+    setRunBusy(item.id);
+    try {
+      await fetch(`/api/humanizer/history/${item.id}`, { method: "DELETE" });
+      if (activeRun?.id === item.id) { setActiveRun(null); setSaveState("idle"); window.history.replaceState(null, "", "/humanizer"); }
+      void refreshRuns();
+    } finally { setRunBusy(null); }
+  }
+
+  const groupedRuns = useMemo(() => {
+    const m = new Map<string, RunListItem[]>();
+    for (const r of runs) {
+      const g = m.get(r.applicantKey) ?? [];
+      g.push(r);
+      m.set(r.applicantKey, g);
+    }
+    return [...m.entries()];
+  }, [runs]);
+  const modeBadge = (m: string) => m === "balanced" ? "Balanced" : m === "titan" ? "Titan" : m === "apex" ? "Apex" : m === "selective" ? "Selective" : "Detection";
 
   // The workspace (paragraph cards + rails) opens once a humanized
   // draft OR a detection report exists — detection alone upgrades the
@@ -455,6 +686,57 @@ export function StandaloneStudio() {
 
         {/* ---------- Top compact context bar ---------- */}
         <div className="border border-dvivid-border rounded-card bg-white px-3 py-2.5 flex flex-wrap items-center gap-2">
+          {/* Applicant picker — link to a student/profiler record or
+              type a free-text name; drives version grouping. */}
+          <div className="relative">
+            <button type="button" onClick={() => setApplicantOpen(o => !o)} aria-expanded={applicantOpen}
+              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-input border text-xs font-medium ${applicant.name ? "border-dvivid-primary/40 bg-dvivid-primary-light text-dvivid-primary" : "border-dvivid-border-light text-dvivid-text-secondary hover:bg-gray-50"}`}>
+              <span className="text-dvivid-text-muted">Applicant:</span>
+              <span className="max-w-[160px] truncate">{applicant.name || "Not set"}</span>
+              <span className="text-[10px]">▾</span>
+            </button>
+            {applicantOpen && (
+              <div className="absolute z-30 mt-1 w-72 border border-dvivid-border rounded-card bg-white shadow-card p-2 space-y-1.5">
+                <input autoFocus value={applicantQ} onChange={e => setApplicantQ(e.target.value)}
+                  placeholder="Search students / profiler…" maxLength={120}
+                  className="w-full border border-dvivid-border-light rounded-input px-2 py-1 text-xs focus:outline-none focus-visible:shadow-focus" />
+                <div className="max-h-52 overflow-y-auto space-y-0.5">
+                  {applicantHits.students.map(s => (
+                    <button key={s.id} type="button"
+                      onClick={() => { setApplicant({ kind: "student", id: s.id, name: `${s.firstName} ${s.lastName}`.trim() }); if (s.country) setFt(f => ({ ...f, country: f.country || s.country })); setApplicantOpen(false); }}
+                      className="w-full text-left px-2 py-1.5 rounded-input text-xs hover:bg-dvivid-surface-alt">
+                      <span className="font-medium text-dvivid-text-primary">{s.firstName} {s.lastName}</span>
+                      <span className="text-dvivid-text-muted"> · Student{s.country ? ` · ${s.country}` : ""}</span>
+                    </button>
+                  ))}
+                  {applicantHits.profiles.map(p => (
+                    <button key={p.id} type="button"
+                      onClick={() => { setApplicant({ kind: "profiler", id: p.id, name: p.candidateName }); if (p.targetProgram) setCtxProgram(c => c || p.targetProgram); setApplicantOpen(false); }}
+                      className="w-full text-left px-2 py-1.5 rounded-input text-xs hover:bg-dvivid-surface-alt">
+                      <span className="font-medium text-dvivid-text-primary">{p.candidateName}</span>
+                      <span className="text-dvivid-text-muted"> · Profiler{p.targetProgram ? ` · ${p.targetProgram}` : ""}</span>
+                    </button>
+                  ))}
+                  {applicantQ.trim() && (
+                    <button type="button"
+                      onClick={() => { setApplicant({ kind: "external", name: applicantQ.trim() }); setApplicantOpen(false); }}
+                      className="w-full text-left px-2 py-1.5 rounded-input text-xs hover:bg-dvivid-surface-alt text-dvivid-primary font-medium">
+                      Use “{applicantQ.trim()}” (unlinked)
+                    </button>
+                  )}
+                  {!applicantHits.students.length && !applicantHits.profiles.length && !applicantQ.trim() && (
+                    <p className="px-2 py-1.5 text-[11px] text-dvivid-text-muted">Type a name to search, or keep it unlinked.</p>
+                  )}
+                </div>
+                {applicant.name && (
+                  <button type="button" onClick={() => { setApplicant({ kind: "external", name: "" }); setApplicantOpen(false); }}
+                    className="w-full text-left px-2 py-1 text-[11px] text-dvivid-error hover:bg-red-50 rounded-input">
+                    Clear applicant
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
           <input value={ctxUniversity} onChange={e => setCtxUniversity(e.target.value)}
             placeholder="Target University (optional)" maxLength={200}
             className="flex-1 min-w-[140px] border border-dvivid-border-light rounded-input px-2 py-1 text-xs focus:outline-none focus-visible:shadow-focus" />
@@ -477,6 +759,23 @@ export function StandaloneStudio() {
           <span className="text-xs text-dvivid-text-muted whitespace-nowrap">
             {words.toLocaleString()}/{maxWords.toLocaleString()} words
           </span>
+          {/* live save status — every paid rewrite is versioned */}
+          <span className={`px-1.5 py-0.5 rounded-sm text-[10px] font-semibold border whitespace-nowrap ${
+            saveState === "saved" ? "border-dvivid-success/40 bg-dvivid-success-light text-dvivid-success"
+            : saveState === "saving" ? "border-dvivid-border-light bg-gray-50 text-dvivid-text-secondary"
+            : saveState === "error" ? "border-red-300 bg-red-50 text-red-700"
+            : "border-dvivid-border-light text-dvivid-text-muted"}`}>
+            {saveState === "saving" ? "Saving…"
+              : saveState === "saved" && activeRun ? `Saved · v${activeRun.versionNumber}`
+              : saveState === "error" ? "Save failed — will retry on next change"
+              : "Unsaved draft"}
+          </span>
+          {activeRun && (
+            <button type="button" onClick={newDraft}
+              className="px-2 py-0.5 rounded border border-dvivid-border-light text-[11px] font-medium text-dvivid-text-secondary hover:text-dvivid-primary hover:border-dvivid-primary whitespace-nowrap">
+              + New Draft
+            </button>
+          )}
         </div>
 
         {!showWorkspace ? (
@@ -641,28 +940,81 @@ export function StandaloneStudio() {
           </div>
         )}
 
-        {/* ---------- Report history (collapsible footer) ---------- */}
-        {history.length > 0 && (
-          <div className="border border-dvivid-border rounded-card bg-white">
-            <button type="button" onClick={() => setHistoryOpen(!historyOpen)} aria-expanded={historyOpen}
-              className="w-full flex items-center gap-2 px-4 py-2.5 text-left hover:bg-dvivid-surface-alt rounded-card">
-              <span className="text-sm font-semibold text-dvivid-text-primary">Report history (this browser)</span>
-              <span className={`ml-auto text-dvivid-text-muted text-xs transition-transform ${historyOpen ? "rotate-180" : ""}`}>▾</span>
-            </button>
-            {historyOpen && (
-              <div className="px-4 pb-4 space-y-1.5">
-                {history.map(h => (
-                  <div key={h.id} className="flex items-center justify-between text-xs text-dvivid-text-secondary">
-                    <span>{new Date(h.checkedAt).toLocaleString()} · {(h.detectors ?? []).map((d: string) => DETECTOR_NAMES[d as DetectorId] ?? d).join(", ")} · {h.target} · {h.words} words</span>
-                    <span className="text-dvivid-text-muted">
-                      {(h.scores ?? []).filter((s: any) => s.status === "SCORED" && detectorTileVisible(s)).map((s: any) => `${DETECTOR_NAMES[s.detector as DetectorId] ?? s.detector} ${Math.round(s.scorePercent)}%`).join(" · ") || "no scores"}
-                    </span>
+        {/* ---------- Applicant history (DB-backed, grouped) ---------- */}
+        <div className="border border-dvivid-border rounded-card bg-white">
+          <button type="button" onClick={() => setHistoryOpen(!historyOpen)} aria-expanded={historyOpen}
+            className="w-full flex items-center gap-2 px-4 py-2.5 text-left hover:bg-dvivid-surface-alt rounded-card">
+            <span className="text-sm font-semibold text-dvivid-text-primary">Applicant history</span>
+            <span className="text-[11px] text-dvivid-text-muted">{runs.length ? `${runs.length} saved version${runs.length === 1 ? "" : "s"}` : "saved runs appear here"}</span>
+            <span className={`ml-auto text-dvivid-text-muted text-xs transition-transform ${historyOpen ? "rotate-180" : ""}`}>▾</span>
+          </button>
+          {historyOpen && (
+            <div className="px-4 pb-4 space-y-3">
+              <input value={historyQ} onChange={e => { setHistoryQ(e.target.value); }}
+                onKeyDown={e => { if (e.key === "Enter") void refreshRuns(e.currentTarget.value); }}
+                onBlur={() => void refreshRuns(historyQ)}
+                placeholder="Filter by applicant or university…" maxLength={120}
+                className="w-full max-w-sm border border-dvivid-border-light rounded-input px-2 py-1.5 text-xs focus:outline-none focus-visible:shadow-focus" />
+              {groupedRuns.length === 0 && (
+                <p className="text-xs text-dvivid-text-muted">No saved runs yet — every humanized document is versioned here automatically.</p>
+              )}
+              {groupedRuns.map(([key, items]) => {
+                const head = items[0];
+                const open = openGroups.has(key);
+                const latest = items.reduce((a, b) => a.updatedAt > b.updatedAt ? a : b).updatedAt;
+                return (
+                  <div key={key} className="border border-dvivid-border-light rounded-card">
+                    <button type="button"
+                      onClick={() => setOpenGroups(s => { const n = new Set(s); n.has(key) ? n.delete(key) : n.add(key); return n; })}
+                      className="w-full flex items-center gap-2 px-3 py-2 text-left hover:bg-dvivid-surface-alt rounded-card">
+                      <span className="text-xs font-semibold text-dvivid-text-primary truncate">
+                        {head.applicantName}
+                        {head.targetUniversity ? ` · ${head.targetUniversity}` : ""}
+                        {head.program ? ` (${head.program})` : ""}
+                      </span>
+                      <span className="text-[11px] text-dvivid-text-muted whitespace-nowrap">
+                        {items.length} version{items.length === 1 ? "" : "s"} · {new Date(latest).toLocaleDateString()}
+                      </span>
+                      <span className={`ml-auto text-dvivid-text-muted text-xs transition-transform ${open ? "rotate-180" : ""}`}>▾</span>
+                    </button>
+                    {open && (
+                      <div className="px-3 pb-3 space-y-1.5">
+                        {items.map(item => (
+                          <div key={item.id} className="flex items-center gap-2 flex-wrap text-xs border-t border-dvivid-border-light pt-1.5">
+                            <span className={`px-1.5 py-0.5 rounded-sm font-semibold ${activeRun?.id === item.id ? "bg-dvivid-primary text-white" : "bg-dvivid-surface-alt text-dvivid-text-primary"}`}>v{item.versionNumber}</span>
+                            <span className="px-1.5 py-0.5 rounded-sm bg-dvivid-surface-alt text-dvivid-text-secondary">{modeBadge(item.ryneMode)}</span>
+                            <span className="text-dvivid-text-muted">{new Date(item.updatedAt).toLocaleString()}</span>
+                            <span className="text-dvivid-text-muted">{item.humanizedWordCount.toLocaleString()}w</span>
+                            {(item.detectionScores ?? []).filter(s => detectorTileVisible(s)).map(s => (
+                              <span key={s.detector} className="px-1.5 py-0.5 rounded-sm bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-medium">
+                                {DETECTOR_NAMES[s.detector] ?? s.detector} {s.status === "SCORED" ? `${Math.round(s.scorePercent ?? 0)}%` : "err"}
+                              </span>
+                            ))}
+                            {item.hasQaAudit && <span className="px-1.5 py-0.5 rounded-sm bg-blue-50 border border-blue-200 text-blue-700 text-[10px] font-medium">QA</span>}
+                            <span className="ml-auto flex items-center gap-1.5">
+                              <button type="button" disabled={runBusy === item.id} onClick={() => void openRun(item.id)}
+                                className="px-2 py-0.5 rounded border border-dvivid-primary/40 text-dvivid-primary text-[11px] font-medium hover:bg-dvivid-primary-light disabled:opacity-50">
+                                {runBusy === item.id ? "…" : "Open"}
+                              </button>
+                              <button type="button" disabled={runBusy === item.id} onClick={() => void downloadRunDocx(item)}
+                                className="px-2 py-0.5 rounded border border-dvivid-border-light text-dvivid-text-secondary text-[11px] hover:bg-gray-50 disabled:opacity-50">.docx</button>
+                              {item.detectionScores?.length ? (
+                                <button type="button" disabled={runBusy === item.id} onClick={() => void downloadRunPdf(item)}
+                                  className="px-2 py-0.5 rounded border border-dvivid-border-light text-dvivid-text-secondary text-[11px] hover:bg-gray-50 disabled:opacity-50">Report PDF</button>
+                              ) : null}
+                              <button type="button" disabled={runBusy === item.id} onClick={() => void deleteRunById(item)}
+                                className="px-2 py-0.5 rounded border border-red-200 text-dvivid-error text-[11px] hover:bg-red-50 disabled:opacity-50">Delete</button>
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
+                );
+              })}
+            </div>
+          )}
+        </div>
       </div>
     </PageContainer>
   );

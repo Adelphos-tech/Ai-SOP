@@ -86,9 +86,19 @@ export interface HumanizerPanelProps {
   /** Application target country — labels the Region "Auto" option and
    *  defaults the regional style + QA advisor spelling context. */
   applicationCountry?: string | null;
+  /** Applicant linkage for the persistent humanizer_runs history —
+   *  completed Ryne passes auto-save as v1/v2/v3 and can be restored
+   *  even if the counselor leaves before clicking Apply. */
+  historyLink?: {
+    studentId: string;
+    applicationId?: string;
+    university?: string;
+    program?: string;
+    country?: string;
+  } | null;
 }
 
-export default function HumanizerPanel({ version, configured, pricing, apiUrl, documentId, detection, onSave, onDirtyChange, restorable, onRestore, onVersionDrift, applicationCountry }: HumanizerPanelProps) {
+export default function HumanizerPanel({ version, configured, pricing, apiUrl, documentId, detection, onSave, onDirtyChange, restorable, onRestore, onVersionDrift, applicationCountry, historyLink }: HumanizerPanelProps) {
   const [models, setModels] = useState<RyneModelSpec[]>(FALLBACK_MODELS);
   const [mode, setMode] = useState<Mode>(() => defaultHumanizerMode(countWords(version.content), "apex"));
   const [modeChosen, setModeChosen] = useState(false);
@@ -120,6 +130,10 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
   const [reportRuns, setReportRuns] = useState<ReportRun[]>([]);
   const [draftCheck, setDraftCheck] = useState<{ text: string; detector: DetectorId; pct: number; meaning?: string; passages?: FlaggedPassage[] } | null>(null);
   const [checking, setChecking] = useState<"original" | "humanized" | null>(null);
+  // Persistent per-application run history (humanizer_runs) — prior
+  // paid Ryne passes stay reopenable from this selector.
+  const [pastRuns, setPastRuns] = useState<Array<{ id: string; versionNumber: number; ryneMode: string; humanizedWordCount: number; updatedAt: string }>>([]);
+  const [runBusy, setRunBusy] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
   // Reused ONLY when the previous attempt never got a response (network
   // failure) — the server then dedupes instead of billing twice.
@@ -314,6 +328,7 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
       if (!res.ok) { setNotice({ tone: "error", text: data.error || "Humanizing could not be completed. Please try again." }); return; }
       const r = data.result as DocumentHumanizeResult;
       setResult(r); setEdited(null); setApplied(false); setView("humanized");
+      saveRunToHistory(r);
       const warnings = [
         r.wordCountNotice ?? "",
         r.structureWarnings ? `Ryne changed the paragraph structure in ${r.structureWarnings} section(s) — those are shown as whole blocks.` : "",
@@ -360,6 +375,48 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
     try { return new URL(apiUrl, "http://x").searchParams.get("applicationId") ?? undefined; }
     catch { return undefined; }
   }, [apiUrl]);
+
+  // ---------- persistent run history (humanizer_runs) ----------
+  const linkAppId = historyLink?.applicationId ?? applicationId;
+  async function refreshPastRuns() {
+    if (!linkAppId) return;
+    const r = await fetch(`/api/humanizer/history?applicationId=${encodeURIComponent(linkAppId)}`);
+    const d = await r.json().catch(() => ({}));
+    if (r.ok) setPastRuns(d.runs ?? []);
+  }
+  useEffect(() => { void refreshPastRuns(); }, [linkAppId]); // eslint-disable-line react-hooks/exhaustive-deps
+  /** Every completed Ryne pass is filed as the next version under the
+   *  applicant — fire-and-forget so a save hiccup never blocks review. */
+  function saveRunToHistory(r: DocumentHumanizeResult) {
+    if (!historyLink?.studentId) return;
+    void fetch("/api/humanizer/history", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        studentId: historyLink.studentId, applicationId: linkAppId,
+        targetUniversity: historyLink.university, program: historyLink.program, country: historyLink.country,
+        ryneMode: r.mode ?? mode, fineTune: ft,
+        originalText: version.content, humanizedText: r.content,
+      }),
+    }).then(res => { if (res.ok) void refreshPastRuns(); }).catch(() => { /* best-effort — the draft itself stays in memory */ });
+  }
+  /** Restore a saved pass as the working draft — Apply/Save uses the
+   *  normal flow from here. */
+  async function restoreRun(id: string) {
+    setRunBusy(true);
+    try {
+      const res = await fetch(`/api/humanizer/history/${id}`);
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok || !d.run) return;
+      setResult(null);
+      setEdited(d.run.humanizedText);
+      setApplied(false);
+      setEditing(false);
+      setFineTuning(true);
+      setView("humanized");
+      if (d.run.qaAudit) setQa({ ...d.run.qaAudit, text: d.run.humanizedText });
+      setNotice({ tone: "info", text: `Loaded saved Ryne pass v${d.run.versionNumber} — apply and save to make it the document version.` });
+    } finally { setRunBusy(false); }
+  }
   const outputParas = useMemo(() => output.split(/\n{2,}/), [output]);
   const qaStale = !!qa && qa.text !== output;
   const qaBatchTargets = qa ? qa.recommendedRyneParagraphs.filter(i => i < outputParas.length && !locked.has(i)) : [];
@@ -495,6 +552,20 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
               autoCountry={applicationCountry ?? undefined}
               writingDnaAvailable={!!version.content.trim()} />
           </div>
+        )}
+        {pastRuns.length > 0 && (
+          <label className="flex items-center gap-2 text-xs text-dvivid-text-secondary">
+            <span className="whitespace-nowrap">Previous humanized versions</span>
+            <select value="" disabled={runBusy} onChange={e => { if (e.target.value) void restoreRun(e.target.value); }}
+              className="border border-dvivid-border-light rounded-input px-2 py-1 text-xs bg-white focus:outline-none focus-visible:shadow-focus max-w-[220px]">
+              <option value="">{runBusy ? "Loading…" : `${pastRuns.length} saved pass${pastRuns.length === 1 ? "" : "es"}…`}</option>
+              {pastRuns.map(r => (
+                <option key={r.id} value={r.id}>
+                  v{r.versionNumber} · {modelLabel(r.ryneMode) || r.ryneMode} · {r.humanizedWordCount.toLocaleString()}w · {new Date(r.updatedAt).toLocaleDateString()}
+                </option>
+              ))}
+            </select>
+          </label>
         )}
         <div className="ml-auto flex items-center gap-3 text-xs text-dvivid-text-secondary">
           <span>Words: <b className="text-dvivid-text-primary">{stats.ow.toLocaleString()}</b></span>

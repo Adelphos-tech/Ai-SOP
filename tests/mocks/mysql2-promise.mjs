@@ -455,6 +455,87 @@ async function exec(sql, params = []) {
       .map(([k, v]) => ({ scope: k.split("|")[0], scope_key: k.split("|")[1], ...v }))];
   }
 
+  // ---- humanizer_runs (per-applicant versioned history) ----
+  if (!store.humanizerRuns) store.humanizerRuns = {};
+  // Named version locks — serialize per key like real GET_LOCK.
+  // Each acquisition pushes its own release onto a FIFO: a second
+  // acquirer must not overwrite the first's release handle.
+  if (/SELECT GET_LOCK\(/.test(s)) {
+    const key = params[0];
+    store.lockTails = store.lockTails ?? {};
+    store.lockQueues = store.lockQueues ?? {};
+    const prev = store.lockTails[key] ?? Promise.resolve();
+    let release;
+    const tail = prev.then(() => new Promise(r => (release = r)));
+    store.lockTails[key] = tail;
+    (store.lockQueues[key] = store.lockQueues[key] ?? []).push(() => release?.());
+    await prev;
+    return [[{ got: 1 }]];
+  }
+  if (/SELECT RELEASE_LOCK\(/.test(s)) {
+    store.lockQueues?.[params[0]]?.shift()?.();
+    return [[{ rel: 1 }]];
+  }
+  if (/SELECT COALESCE\(MAX\(version_number\)/.test(s) && /FROM humanizer_runs/.test(s)) {
+    const next = Math.max(0, ...Object.values(store.humanizerRuns)
+      .filter(r => r.applicant_key === params[0]).map(r => Number(r.version_number))) + 1;
+    return [[{ next_version: next }]];
+  }
+  if (/^INSERT INTO humanizer_runs/.test(s)) {
+    const [id, creator, studentId, profilerId, appId, appKey, appName, uni, prog, country,
+      ver, rmode, ftJson, orig, hum, owc, hwc, detJson, qaJson] = params;
+    store.humanizerRuns[id] = {
+      id, created_by_user_id: creator, student_id: studentId, profiler_profile_id: profilerId,
+      application_id: appId, applicant_key: appKey, applicant_name: appName,
+      target_university: uni, program: prog, country, version_number: ver,
+      ryne_mode: rmode, fine_tune_json: ftJson, original_text: orig, humanized_text: hum,
+      original_word_count: owc, humanized_word_count: hwc,
+      detection_report_json: detJson, qa_audit_json: qaJson,
+      created_at: new Date(), updated_at: new Date(),
+    };
+    return [{ affectedRows: 1 }];
+  }
+  if (/FROM humanizer_runs WHERE \(created_by_user_id = \?/.test(s)) {
+    const [creatorId, role, ak, ak2, appId, appId2, q, like] = params;
+    const needle = String(like).replace(/%/g, "").toLowerCase();
+    const rows = Object.values(store.humanizerRuns)
+      .filter(r => r.created_by_user_id === creatorId || r.student_id
+        || r.profiler_profile_id || r.application_id || role === "ADMIN")
+      .filter(r => ak === "" || r.applicant_key === ak2)
+      .filter(r => appId === "" || r.application_id === appId2)
+      .filter(r => q === "" || String(r.applicant_name ?? "").toLowerCase().includes(needle)
+        || String(r.target_university ?? "").toLowerCase().includes(needle)
+        || String(r.program ?? "").toLowerCase().includes(needle))
+      .sort((a, b) => a.applicant_key === b.applicant_key
+        ? Number(b.version_number) - Number(a.version_number)
+        : String(a.applicant_key).localeCompare(String(b.applicant_key)))
+      .map(r => ({ ...r }));
+    return [rows];
+  }
+  if (/^SELECT \* FROM humanizer_runs WHERE id = \?$/.test(s)) {
+    const row = store.humanizerRuns[params[0]];
+    return [row ? [{ ...row }] : []];
+  }
+  if (/^UPDATE humanizer_runs SET /.test(s)) {
+    const m = s.match(/^UPDATE humanizer_runs SET (.+?) WHERE id = \?$/);
+    const cols = m[1].split(",").map(x => x.trim().split(/\s+/)[0]);
+    const id = params[params.length - 1];
+    const row = store.humanizerRuns[id];
+    if (!row) return [{ affectedRows: 0 }];
+    cols.forEach((col, i) => { row[col] = params[i]; });
+    row.updated_at = new Date();
+    return [{ affectedRows: 1 }];
+  }
+  if (/^DELETE FROM humanizer_runs WHERE id = \?$/.test(s)) {
+    const existed = !!store.humanizerRuns[params[0]];
+    if (existed) delete store.humanizerRuns[params[0]];
+    return [{ affectedRows: existed ? 1 : 0 }];
+  }
+  if (/^SELECT \* FROM students WHERE id = \?$/.test(s)) {
+    const row = store.students?.[params[0]];
+    return [row ? [row] : []];
+  }
+
   throw new Error(`mock mysql2: unhandled SQL: ${s}`);
 }
 

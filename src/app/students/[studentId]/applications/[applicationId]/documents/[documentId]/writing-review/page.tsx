@@ -217,6 +217,12 @@ export default function WritingStudioPage() {
               onRestore={onRestore}
               onVersionDrift={load}
               applicationCountry={application?.country ?? null}
+              historyLink={{
+                studentId, applicationId,
+                university: application?.universityName,
+                program: application?.programName,
+                country: application?.country,
+              }}
             />
           </div>
           <div hidden={studio !== "report"}>
