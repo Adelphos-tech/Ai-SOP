@@ -172,12 +172,18 @@ export function ryneRewriteStatus(): RewriteProviderStatus {
   };
 }
 
-/** Whether a detector earns a tile at all. NOT_CONNECTED (no
- *  credentials) and UNAVAILABLE (no supported API path) can never
- *  produce a score — permanent placeholders, hidden everywhere.
- *  SCORED/ERROR/PENDING are real states and stay. */
+/** Whether a detector earns a tile at all. Only genuine outcomes on
+ *  still-supported detectors render: SCORED (real provider response)
+ *  and ERROR (a requested check that failed — billing/provider issues
+ *  stay visible). Everything else is hidden from pills, panels and
+ *  PDFs: PENDING/NOT_CONNECTED/UNAVAILABLE/legacy NOT_CHECKED are all
+ *  just "not run", and non-working detectors (Turnitin — no API;
+ *  Originality/QuillBot — verified broken upstream) never render even
+ *  if an old saved report stored a score for them. */
 export function detectorTileVisible(s: DetectorScore): boolean {
-  return s.status !== "NOT_CONNECTED" && s.status !== "UNAVAILABLE";
+  if (s.status !== "SCORED" && s.status !== "ERROR") return false;
+  const d = listDetectorDescriptors().find(x => x.detector === s.detector);
+  return Boolean(d && d.integration !== "NONE" && !d.disabledReason);
 }
 
 /** Short counselor-facing label for a non-scored tile. Distinguishes

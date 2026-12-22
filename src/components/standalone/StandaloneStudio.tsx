@@ -655,7 +655,7 @@ export function StandaloneStudio() {
                   <div key={h.id} className="flex items-center justify-between text-xs text-dvivid-text-secondary">
                     <span>{new Date(h.checkedAt).toLocaleString()} · {(h.detectors ?? []).map((d: string) => DETECTOR_NAMES[d as DetectorId] ?? d).join(", ")} · {h.target} · {h.words} words</span>
                     <span className="text-dvivid-text-muted">
-                      {(h.scores ?? []).filter((s: any) => s.status === "SCORED").map((s: any) => `${DETECTOR_NAMES[s.detector as DetectorId] ?? s.detector} ${Math.round(s.scorePercent)}%`).join(" · ") || "no scores"}
+                      {(h.scores ?? []).filter((s: any) => s.status === "SCORED" && detectorTileVisible(s)).map((s: any) => `${DETECTOR_NAMES[s.detector as DetectorId] ?? s.detector} ${Math.round(s.scorePercent)}%`).join(" · ") || "no scores"}
                     </span>
                   </div>
                 ))}

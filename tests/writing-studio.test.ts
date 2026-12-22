@@ -961,7 +961,7 @@ async function main() {
 
   await check("PDF: error detector shows Temporarily unavailable, never 0%", async () => {
     const text = await pdfText((await generateDetectionReportPdf({
-      ...pdfBase, scores: [pdfBase.scores[2]],
+      ...pdfBase, scores: [{ detector: "ZEROGPT" as const, status: "ERROR" as const, error: { code: "HTTP" as const, message: "502" } }],
     })).buffer);
     assert.ok(text.includes("Temporarily unavailable"));
     assert.ok(!text.includes("0%"));

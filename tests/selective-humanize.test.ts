@@ -207,21 +207,29 @@ async function main() {
     } finally { globalThis.fetch = origFetch; }
   });
 
-  /* ---------- D. unchecked detector tiles hidden ---------- */
-  await check("NOT_CONNECTED/UNAVAILABLE tiles hidden from pills + report + PDF; SCORED/ERROR/PENDING stay", () => {
+  /* ---------- D. unchecked/non-working detector tiles hidden ---------- */
+  await check("only SCORED/ERROR on working detectors render — no 'Not checked' pill/card anywhere", () => {
     const scores = [
       score("GPTZERO", "SCORED", 12),
       score("REILAA", "ERROR"),
+      score("RYNE_AI", "PENDING"),       // Beast Mode "Not checked" — hidden
+      score("SURFER", "PENDING"),        // unchecked opt-in — hidden
       score("TURNITIN", "PENDING"),
       score("QUILLBOT", "UNAVAILABLE"),
       score("ORIGINALITY", "NOT_CONNECTED"),
       score("SURFER", "NOT_CONNECTED"),
     ];
-    assert.deepEqual(scores.filter(detectorTileVisible).map(s => s.status), ["SCORED", "ERROR", "PENDING"]);
+    assert.deepEqual(scores.filter(detectorTileVisible).map(s => s.detector), ["GPTZERO", "REILAA"]);
     const pdfCards = dedupeDetectorCards(scores).filter(detectorTileVisible);
-    assert.equal(pdfCards.length, 3);
-    assert.ok(pdfCards.every(s => s.status === "SCORED" || s.status === "ERROR" || s.status === "PENDING"));
-    // Errored detectors remain visible — "Credits exhausted" is real signal.
+    assert.equal(pdfCards.length, 2);
+    assert.ok(pdfCards.every(s => s.status === "SCORED" || s.status === "ERROR"));
+    // Legacy reports: stored SCORED non-working detectors + unknown keys drop cleanly.
+    const legacy = [score("TURNITIN", "SCORED", 63), score("ORIGINALITY", "SCORED", 88), score("QUILLBOT", "SCORED", 45)];
+    assert.deepEqual(legacy.filter(detectorTileVisible), []);
+    // A checked-and-run Surfer or a Beast Mode score still renders.
+    assert.ok(detectorTileVisible(score("SURFER", "SCORED", 37)));
+    assert.ok(detectorTileVisible(score("RYNE_AI", "SCORED", 4)));
+    // Errored requested detectors remain visible — "Credits exhausted" is real signal.
     assert.ok(detectorTileVisible(score("GPTZERO", "ERROR")));
   });
 

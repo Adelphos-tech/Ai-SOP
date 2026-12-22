@@ -223,19 +223,47 @@ async function main() {
     const cards = dedupeDetectorCards([score("REILAA", "UNAVAILABLE"), score("TURNITIN", "UNAVAILABLE")]);
     assert.equal(cards.length, 2); // Turnitin is a different label — never merged
   });
-  await check("non-runnable tiles (NOT_CONNECTED/UNAVAILABLE) are hidden; scored/errored/pending stay", () => {
+  await check("only real outcomes on working detectors render — no 'Not checked' pill/card anywhere", () => {
     const scores = [
       score("GPTZERO", "SCORED", 12),
-      score("REILAA", "ERROR"),
+      score("REILAA", "ERROR"),          // requested check failed — stays visible
+      score("RYNE_AI", "PENDING"),       // "Ryne AI (Beast Mode) · Not checked" — hidden
+      score("SURFER", "PENDING"),        // "Surfer · Not checked" — hidden
       score("TURNITIN", "PENDING"),
       score("QUILLBOT", "UNAVAILABLE"),
       score("ORIGINALITY", "NOT_CONNECTED"),
+      { detector: "ZEROGPT", status: "NOT_CHECKED" } as any, // legacy stored status
     ];
-    assert.deepEqual(scores.filter(detectorTileVisible).map(s => s.status), ["SCORED", "ERROR", "PENDING"]);
-    // PDF path: dedupe then filter — placeholders never reach the card grid.
+    assert.deepEqual(scores.filter(detectorTileVisible).map(s => s.detector), ["GPTZERO", "REILAA"]);
+    // PDF path: dedupe then filter — no "Not checked" rows beneath real cards.
     const pdfCards = dedupeDetectorCards(scores).filter(detectorTileVisible);
-    assert.equal(pdfCards.length, 3);
-    assert.ok(pdfCards.every(s => s.status === "SCORED" || s.status === "ERROR" || s.status === "PENDING"));
+    assert.equal(pdfCards.length, 2);
+    assert.ok(pdfCards.every(s => s.status === "SCORED" || s.status === "ERROR"));
+  });
+  await check("legacy saved reports with non-working detectors filter cleanly — even stored SCORED entries", () => {
+    const legacy = [
+      score("TURNITIN", "SCORED", 63),      // no API path — never render
+      score("ORIGINALITY", "SCORED", 88),   // verified broken upstream
+      score("QUILLBOT", "SCORED", 45),
+      score("GPTZERO", "SCORED", 22),
+      { detector: "PLAGSCAN", status: "SCORED", scorePercent: 10 } as any, // unknown legacy key
+    ];
+    assert.deepEqual(legacy.filter(detectorTileVisible).map(s => s.detector), ["GPTZERO"]);
+    assert.deepEqual(dedupeDetectorCards(legacy).filter(detectorTileVisible).map(s => s.detector), ["GPTZERO"]);
+  });
+  await check("a checked-and-run Surfer (SCORED/ERROR) still renders — opt-in only, never when unrun", () => {
+    assert.ok(detectorTileVisible(score("SURFER", "SCORED", 37)));
+    assert.ok(detectorTileVisible(score("SURFER", "ERROR")));
+    assert.ok(!detectorTileVisible(score("SURFER", "PENDING")));
+    assert.ok(!detectorTileVisible(score("SURFER", "NOT_CONNECTED")));
+  });
+  await check("an error on a requested working detector stays visible", () => {
+    const errored = {
+      detector: "GPTZERO", status: "ERROR",
+      error: { code: "INSUFFICIENT_CREDITS", message: "x" },
+    } as any;
+    assert.ok(detectorTileVisible(errored));
+    assert.equal(detectorErrorLabel(errored), "Credits exhausted — contact admin");
   });
 
   /* ---------- D2. Fact-drop warnings ignore generic words ---------- */
