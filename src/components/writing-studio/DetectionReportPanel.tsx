@@ -12,7 +12,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { PrimaryButton, SecondaryButton } from "@/components/ui";
 import type { DetectionResult, DetectorId, DetectorScore } from "@/lib/writing-review/types";
-import { listDetectorDescriptors, getDetectorLogoPath, detectorErrorLabel } from "@/lib/writing-review/detectors";
+import { listDetectorDescriptors, getDetectorLogoPath, detectorErrorLabel, detectorTileVisible } from "@/lib/writing-review/detectors";
 import {
   aggregateFindings, applySpanEdits, detectorVerdict, isReportOutdated,
   type ReportRun, type SentenceFinding, type SpanEdit,
@@ -151,7 +151,7 @@ export default function DetectionReportPanel({ version, config, apiUrl, pdfUrl, 
   const agg = useMemo(() => active
     ? aggregateFindings(version.content, active.detection.passages, active.detection.scores.filter(s => active.detectors.includes(s.detector)))
     : null, [active, version.content]);
-  const runScores = active ? active.detection.scores.filter(s => active.detectors.includes(s.detector)) : [];
+  const runScores = active ? active.detection.scores.filter(s => active.detectors.includes(s.detector) && detectorTileVisible(s)) : [];
   const verdicts = runScores.map(detectorVerdict).filter(Boolean);
 
   function toggle(id: string) {

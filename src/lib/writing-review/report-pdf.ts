@@ -10,7 +10,7 @@ import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
 import { readFile } from "fs/promises";
 import { join } from "path";
 import { detectorVerdict } from "./report";
-import { DETECTOR_DISPLAY_NAME, getDetectorLogoFile } from "./detectors";
+import { DETECTOR_DISPLAY_NAME, detectorTileVisible, getDetectorLogoFile } from "./detectors";
 import type { DetectorId, DetectorScore } from "./types";
 
 const PAGE_W = 612, PAGE_H = 792, MARGIN = 50;
@@ -196,7 +196,7 @@ export async function generateDetectionReportPdf(
   const pub = (...p: string[]) => join(process.cwd(), "public", ...p);
   const embed = async (p: string) => { try { return await pdf.embedPng(await readFile(p)); } catch { return null; } };
   const dvLogo = await embed(pub("dvivid_logo.png"));
-  const cards = dedupeDetectorCards(input.scores);
+  const cards = dedupeDetectorCards(input.scores).filter(detectorTileVisible);
   const logos = new Map<string, NonNullable<Awaited<ReturnType<typeof embed>>>>();
   for (const s of cards) {
     if (!logos.has(s.detector)) logos.set(s.detector, await embed(pub("detector-logos", getDetectorLogoFile(s.detector))) as any);

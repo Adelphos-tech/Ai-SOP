@@ -268,10 +268,10 @@ async function main() {
   });
   await check("validateRehumanizeInput clamps — bad mode/text/opId rejected", () => {
     assert.throws(() => validateRehumanizeInput({}), RehumanizeInputError);
-    assert.throws(() => validateRehumanizeInput({ paragraphText: "x", mode: "turbo", operationId: randomUUID() }), /mode/);
-    assert.throws(() => validateRehumanizeInput({ paragraphText: "x", mode: "balanced", operationId: "nope" }), /operationId/);
+    assert.throws(() => validateRehumanizeInput({ paragraphText: "a few words here", mode: "turbo", operationId: randomUUID() }), /mode/);
+    assert.throws(() => validateRehumanizeInput({ paragraphText: "a few words here", mode: "balanced", operationId: "nope" }), /operationId/);
     assert.throws(() => validateRehumanizeInput({ paragraphText: "y".repeat(4_100), mode: "balanced", operationId: randomUUID() }), /character limit/);
-    const ok = validateRehumanizeInput({ paragraphText: " hello ", mode: "titan", operationId: randomUUID(), fineTune: { strength: "bogus" } });
+    const ok = validateRehumanizeInput({ paragraphText: " hello world here ", mode: "titan", operationId: randomUUID(), fineTune: { strength: "bogus" } });
     assert.equal(ok.mode, "titan");
     assert.equal(ok.fineTune.strength, "standard");
   });
@@ -300,7 +300,7 @@ async function main() {
     (globalThis as any).__MOCK_DB = {};
     const spy2 = spyFetch(() => "titan rewritten paragraph text");
     const out2 = await rehumanizeParagraph(validateRehumanizeInput({
-      paragraphText: "para", originalParagraph: "para 2024", mode: "titan",
+      paragraphText: "para text here", originalParagraph: "para text 2024", mode: "titan",
       operationId: randomUUID(),
     }, { actorId: "c-1", ids: { documentId: "doc" }, fetcher: spy2.f }));
     assert.equal(out2.kind, "OK");

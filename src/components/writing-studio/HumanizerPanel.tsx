@@ -14,14 +14,14 @@ import {
   countSentences, countWords, DEFAULT_SECTION_LIMITS, MAX_SECTION_WORDS, missingDetails, planSections, splitParagraphs, wordDiff, type DiffToken,
 } from "@/lib/writing-review/document-structure";
 import type { DocumentHumanizeResult } from "@/lib/writing-review/document-humanizer";
-import { beastModeBadge, latestVersionScore, type ReportRun } from "@/lib/writing-review/report";
-import type { DetectorId, DetectorScore } from "@/lib/writing-review/types";
+import { aggregateFindings, beastModeBadge, latestVersionScore, type ReportRun } from "@/lib/writing-review/report";
+import type { DetectorId, DetectorScore, FlaggedPassage } from "@/lib/writing-review/types";
 import {
   DETECTOR_NAMES, fmtUsd, Notice, persistReportRun, prefersReducedMotion,
   readReportRuns, ScoreBadge, TabBar, Toggle, type StudioVersion,
 } from "./shared";
 import { FineTuneBar, defaultFineTune, type FineTuneState } from "./fine-tune";
-import { ParagraphTools } from "./paragraph-tools";
+import { ParagraphTools, type ParaFlaggedSentence } from "./paragraph-tools";
 import { QaAdvisorCard, type QaAudit } from "./qa-advisor-card";
 
 import type { RyneModelSpec } from "@/lib/writing-review/ryne-models";
@@ -118,7 +118,7 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
   // the draft badge is an explicit Check AI on the exact draft text
   // (or Ryne's own Beast Mode score when the provider returned one).
   const [reportRuns, setReportRuns] = useState<ReportRun[]>([]);
-  const [draftCheck, setDraftCheck] = useState<{ text: string; detector: DetectorId; pct: number; meaning?: string } | null>(null);
+  const [draftCheck, setDraftCheck] = useState<{ text: string; detector: DetectorId; pct: number; meaning?: string; passages?: FlaggedPassage[] } | null>(null);
   const [checking, setChecking] = useState<"original" | "humanized" | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   // Reused ONLY when the previous attempt never got a response (network
@@ -130,7 +130,7 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
   // A new saved version invalidates any draft built from the old one.
   useEffect(() => { setResult(null); setEdited(null); setApplied(false); setEditing(false); setDraftCheck(null); setQa(null); setLocked(new Set()); }, [version.id]);
   useEffect(() => { setReportRuns(readReportRuns(documentId)); }, [documentId]);
-  useEffect(() => { onDirtyChange(!!result); }, [result, onDirtyChange]);
+  useEffect(() => { onDirtyChange(!!result || edited !== null); }, [result, edited, onDirtyChange]);
   useEffect(() => {
     if (!running) return;
     const t0 = Date.now();
@@ -159,7 +159,7 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
   const output = edited ?? result?.content ?? "";
   const pairs = useMemo(() => buildPairs(version.content, result, edited), [version.content, result, edited]);
   const diffs = useMemo(() => highlight ? new Map(pairs.map(p => [p.key, wordDiff(p.left, p.right)])) : null, [pairs, highlight]);
-  const missing = useMemo(() => result ? missingDetails(version.content, output) : [], [result, version.content, output]);
+  const missing = useMemo(() => output.trim() ? missingDetails(version.content, output) : [], [version.content, output]);
   const stats = useMemo(() => ({
     ow: countWords(version.content), os: countSentences(version.content),
     rw: countWords(output), rs: countSentences(output),
@@ -187,6 +187,47 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
       : null;
   const canCheck = !!detection?.configured && !!checkDetector && !running && !checking;
 
+  // Detector-flagged sentences on the ORIGINAL text — from the latest
+  // stored report run matching this exact version hash. Powers the
+  // red highlights + "Select Flagged" in the original workspace.
+  const origFlagged: ParaFlaggedSentence[] = useMemo(() => {
+    const run = reportRuns
+      .filter(r => r.contentHash === version.contentHash)
+      .sort((a, b) => b.checkedAt.localeCompare(a.checkedAt))[0];
+    const passages = run?.detection?.passages ?? [];
+    if (!passages.length) return [];
+    const agg = aggregateFindings(version.content, passages, run.detection.scores ?? []);
+    return agg.findings.map(f => ({
+      text: f.text,
+      detectors: f.detectors.map(d => DETECTOR_NAMES[d.detector] ?? d.detector),
+    }));
+  }, [reportRuns, version.contentHash, version.content]);
+
+  // Flagged sentences on the humanized draft — from the explicit
+  // Check AI run on this exact draft text (passages kept alongside).
+  const humFlagged: ParaFlaggedSentence[] = useMemo(() => {
+    if (!validDraftCheck?.passages?.length) return [];
+    const agg = aggregateFindings(output, validDraftCheck.passages, []);
+    return agg.findings.map(f => ({ text: f.text, detectors: [DETECTOR_NAMES[validDraftCheck.detector] ?? validDraftCheck.detector] }));
+  }, [validDraftCheck, output]);
+
+  const toggleLock = (i: number) =>
+    setLocked(s => { const n = new Set(s); n.has(i) ? n.delete(i) : n.add(i); return n; });
+
+  /** A Ryne result applied from the ORIGINAL workspace — splices into
+   *  the current humanized draft at the same index; when no draft
+   *  exists yet the draft is the original with untouched paragraphs
+   *  copied verbatim, and the view switches to Humanized. */
+  function applyFromOriginal(i: number, newPara: string) {
+    setEdited(prev => {
+      const base = (prev ?? result?.content ?? version.content).split(/\n{2,}/);
+      const next = [...base];
+      if (i < next.length) next[i] = newPara; else next.push(newPara);
+      return next.join("\n\n");
+    });
+    setView("humanized"); setFineTuning(true); setEditing(false); setQa(null);
+  }
+
   async function checkAi(text: string, side: "original" | "humanized") {
     const detector = checkDetector;
     if (!detector || !canCheck) return;
@@ -213,7 +254,7 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
         return;
       }
       if (side === "humanized") {
-        setDraftCheck({ text, detector, pct: s.scorePercent, meaning: s.scoreMeaning });
+        setDraftCheck({ text, detector, pct: s.scorePercent, meaning: s.scoreMeaning, passages: data.detection?.passages });
       } else {
         // A real run on the saved version belongs in report history too.
         const run: ReportRun = {
@@ -408,10 +449,24 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
     );
   };
 
+  // Pre-humanize the original column is itself a selective workspace:
+  // check the flagged paragraphs, re-humanize just those into a new
+  // draft, or highlight a span for a 1-click Ryne selection rewrite.
   const originalBody = (
-    <div className="space-y-3 text-[15px] leading-relaxed text-dvivid-text-primary">
-      {splitParagraphs(version.content).map((p, i) => <p key={i} className="whitespace-pre-wrap">{p}</p>)}
-    </div>
+    <ParagraphTools
+      text={version.content}
+      originalText={version.content}
+      onChange={() => { /* original is read-only — Ryne results route through onRyneApply */ }}
+      onRyneApply={applyFromOriginal}
+      editable={false}
+      flaggedSentences={origFlagged}
+      locked={locked}
+      onToggleLock={toggleLock}
+      models={models}
+      country={ft.country || applicationCountry || undefined}
+      fineTune={ft}
+      extraBody={{ documentId }}
+    />
   );
 
   return (
@@ -449,7 +504,7 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
 
       <div className="px-4 sm:px-6 pt-4 space-y-2" aria-live="polite">
         {notice && <Notice tone={notice.tone}>{notice.text}</Notice>}
-        {result && !applied && (
+        {(result || edited !== null) && !applied && (
           <Notice tone="info" role="status">
             Review the rewrite, then apply and <span className="font-semibold">save this humanized version before running AI Detection</span> — reports only check saved versions.
           </Notice>
@@ -473,7 +528,7 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
         <TabBar label="Document view" value={view} onChange={setView} className="w-full"
           tabs={[
             { id: "original", label: `Original (${stats.ow.toLocaleString()})` },
-            { id: "humanized", label: result ? `Humanized (${stats.rw.toLocaleString()})` : "Humanized" },
+            { id: "humanized", label: result || edited !== null ? `Humanized (${stats.rw.toLocaleString()})` : "Humanized" },
           ]} />
       </div>
 
@@ -521,9 +576,11 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
         <div className={`${view === "humanized" ? "flex" : "hidden"} lg:flex flex-col min-w-0 border rounded-card ${result ? "border-green-200" : "border-dvivid-border"}`}>
           <div className={`flex items-center justify-between gap-2 px-4 py-3 border-b rounded-t-card ${result ? "bg-dvivid-success-light/60 border-green-100" : "bg-dvivid-surface-alt border-dvivid-border-light"}`}>
             <h2 className="text-sm font-semibold text-dvivid-text-primary truncate">
-              Humanized SOP {result && <span className="font-normal text-dvivid-text-muted">· Ryne {modelLabel(result.mode)}{edited !== null ? " · edited" : ""}</span>}
+              Humanized SOP {result
+                ? <span className="font-normal text-dvivid-text-muted">· Ryne {modelLabel(result.mode)}{edited !== null ? " · edited" : ""}</span>
+                : edited !== null && <span className="font-normal text-dvivid-text-muted">· selective draft</span>}
             </h2>
-            {result && (
+            {(result || edited !== null) && (
               <div className="flex items-center gap-1.5 shrink-0">
                 {humBadge && <ScoreBadge label={humBadge.label} percent={humBadge.pct} title={humBadge.title} />}
                 {/* The named-detector check stays available next to the
@@ -533,7 +590,7 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
                   className={`px-2.5 py-1 text-xs font-medium border rounded-button ${fineTuning ? "border-dvivid-primary/50 bg-dvivid-primary-light text-dvivid-primary" : "border-dvivid-border bg-white hover:border-dvivid-primary hover:text-dvivid-primary"}`}>
                   {fineTuning ? "Done Fine-tuning" : "✦ Fine-tune"}
                 </button>
-                <button type="button" onClick={() => { if (!editing) { if (edited === null) setEdited(result.content); setFineTuning(false); } setEditing(!editing); }}
+                <button type="button" onClick={() => { if (!editing) { if (edited === null) setEdited(output); setFineTuning(false); } setEditing(!editing); }}
                   className="px-2.5 py-1 text-xs font-medium border border-dvivid-border rounded-button bg-white hover:border-dvivid-primary hover:text-dvivid-primary">
                   {editing ? "Done" : "Edit"}
                 </button>
@@ -556,7 +613,7 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
                 ))}
                 <SecondaryButton onClick={() => abortRef.current?.abort()} className="!px-3 !py-1.5 text-xs">Cancel</SecondaryButton>
               </div>
-            ) : !result ? (
+            ) : !result && edited === null ? (
               <div className="h-full flex flex-col items-center justify-center text-center gap-3 py-8">
                 <p className="text-sm font-semibold text-dvivid-text-primary">Rewrite the whole document at once</p>
                 <p className="text-xs text-dvivid-text-secondary max-w-xs">
@@ -564,17 +621,19 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
                 </p>
                 <PrimaryButton onClick={humanize} disabled={!configured || !plan.ok}>Humanize Document</PrimaryButton>
                 <p className="text-[11px] text-dvivid-text-muted">~{fmtUsd(estimate)} · {billableWords.toLocaleString()} words · {modelLabel(mode)}</p>
+                <p className="text-[11px] text-dvivid-text-muted">Or select paragraphs / highlight text in the Original panel to humanize only those.</p>
                 {!configured && <p className="text-xs text-dvivid-error">Ryne is not configured on the server.</p>}
               </div>
             ) : editing ? (
               <textarea value={output} onChange={e => setEdited(e.target.value)} aria-label="Edit humanized text"
                 className="w-full min-h-[50vh] text-[15px] leading-relaxed border border-dvivid-border rounded-input p-3 focus:outline-none focus-visible:shadow-focus resize-y" />
-            ) : fineTuning ? (
+            ) : fineTuning || !result ? (
               <ParagraphTools text={output} originalText={version.content}
                 onChange={setEdited}
+                flaggedSentences={humFlagged}
                 findings={qa && qa.text === output ? qa.paragraphFindings : []}
                 locked={locked}
-                onToggleLock={i => setLocked(s => { const n = new Set(s); n.has(i) ? n.delete(i) : n.add(i); return n; })}
+                onToggleLock={toggleLock}
                 highlightIndex={qaJump}
                 models={models}
                 country={ft.country || applicationCountry || undefined}
@@ -592,7 +651,7 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
         </div>
       </div>
 
-      {result && (
+      {(result || edited !== null) && (
         <div className="px-4 sm:px-6 -mt-2 pb-2">
           <QaAdvisorCard
             audit={qa}
@@ -609,7 +668,7 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
         </div>
       )}
 
-      {result && missing.length > 0 && (
+      {(result || edited !== null) && missing.length > 0 && (
         <div className="px-4 sm:px-6 -mt-2 pb-2">
           <Notice tone="warning">
             Check these details from the original — they don&apos;t appear in the rewrite: <b>{missing.join(", ")}</b>
@@ -627,16 +686,16 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
           </span>
         )}
         <div className="flex flex-wrap gap-2 w-full sm:w-auto sm:ml-auto">
-          {result && !applied && <>
+          {(result || edited !== null) && !applied && <>
             <SecondaryButton onClick={humanize} disabled={running} className="flex-1 sm:flex-none">Regenerate</SecondaryButton>
             <SecondaryButton onClick={keepOriginal} disabled={running} className="flex-1 sm:flex-none">Keep Original</SecondaryButton>
             <PrimaryButton onClick={() => { setApplied(true); setEditing(false); }} disabled={running || !output.trim()} className="w-full sm:w-auto">Apply This Rewrite</PrimaryButton>
           </>}
-          {result && applied && <>
+          {(result || edited !== null) && applied && <>
             <SecondaryButton onClick={() => setApplied(false)} disabled={saving} className="flex-1 sm:flex-none">Undo Apply</SecondaryButton>
             <PrimaryButton onClick={save} disabled={saving || !output.trim()} className="flex-1 sm:flex-none ring-2 ring-dvivid-primary/40 ring-offset-1">{saving ? "Saving…" : "Save as New Version"}</PrimaryButton>
           </>}
-          {!result && (
+          {!result && edited === null && (
             <PrimaryButton onClick={humanize} disabled={running || !configured || !plan.ok} className="w-full sm:w-auto">
               {running ? "Humanizing…" : "Humanize Document"}
             </PrimaryButton>

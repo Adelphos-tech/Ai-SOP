@@ -13,6 +13,8 @@ import { normalizeRyneModel } from "./ryne-models";
 import { normalizeFineTune, LENGTH_LOCK_RYNE, STRENGTH_CREATIVITY } from "./fine-tune";
 import { extractFactTokens } from "./fact-tokens";
 import { countWords } from "./document-structure";
+import { checkRewrite, type RewriteCheck } from "./fix-batch";
+import { PASSAGE_MIN_WORDS } from "./selective-humanize";
 
 export const PARAGRAPH_MAX_CHARS = 4_000;
 export const ORIGINAL_PARAGRAPH_MAX_CHARS = 4_000;
@@ -39,18 +41,24 @@ const REHUMANIZE_MODES = new Set(["balanced", "titan", "apex"]);
 /** Validate + normalize the request body; throws RehumanizeInputError. */
 export function validateRehumanizeInput(body: any, ctx: { actorId?: string | null; ids?: RehumanizeInput["ids"]; signal?: AbortSignal; fetcher?: typeof fetch } = {}): RehumanizeInput {
   if (!body || typeof body !== "object") throw new RehumanizeInputError("Request body must be a JSON object");
-  const { paragraphText, originalParagraph, mode, fineTune, country, operationId } = body;
+  const { paragraphText, mode, fineTune, country, operationId } = body;
+  // `originalContext` is the selection-era alias of `originalParagraph`
+  // — same role: source-of-truth paragraph for preserveKeywords.
+  const originalContext = body.originalContext ?? body.originalParagraph;
   if (typeof paragraphText !== "string" || !paragraphText.trim()) {
     throw new RehumanizeInputError("paragraphText is required");
   }
   if (paragraphText.length > PARAGRAPH_MAX_CHARS) {
     throw new RehumanizeInputError(`paragraphText exceeds the ${PARAGRAPH_MAX_CHARS} character limit`);
   }
-  if (originalParagraph != null && typeof originalParagraph !== "string") {
-    throw new RehumanizeInputError("originalParagraph must be a string");
+  if (countWords(paragraphText) < PASSAGE_MIN_WORDS) {
+    throw new RehumanizeInputError(`paragraphText needs at least ${PASSAGE_MIN_WORDS} words — select a longer passage or the whole paragraph`);
   }
-  if (typeof originalParagraph === "string" && originalParagraph.length > ORIGINAL_PARAGRAPH_MAX_CHARS) {
-    throw new RehumanizeInputError(`originalParagraph exceeds the ${ORIGINAL_PARAGRAPH_MAX_CHARS} character limit`);
+  if (originalContext != null && typeof originalContext !== "string") {
+    throw new RehumanizeInputError("originalContext must be a string");
+  }
+  if (typeof originalContext === "string" && originalContext.length > ORIGINAL_PARAGRAPH_MAX_CHARS) {
+    throw new RehumanizeInputError(`originalContext exceeds the ${ORIGINAL_PARAGRAPH_MAX_CHARS} character limit`);
   }
   const m = typeof mode === "string" ? normalizeRyneModel(mode.trim().toLowerCase(), "") : "";
   if (!REHUMANIZE_MODES.has(m)) {
@@ -61,7 +69,7 @@ export function validateRehumanizeInput(body: any, ctx: { actorId?: string | nul
   }
   return {
     paragraphText: paragraphText.trim(),
-    originalParagraph: typeof originalParagraph === "string" ? originalParagraph : undefined,
+    originalParagraph: typeof originalContext === "string" ? originalContext : undefined,
     mode: m,
     fineTune: normalizeFineTune(fineTune, { country: typeof country === "string" ? country : undefined }),
     country: typeof country === "string" && country.trim() ? country.trim().slice(0, 64) : undefined,
@@ -74,12 +82,18 @@ export function validateRehumanizeInput(body: any, ctx: { actorId?: string | nul
 }
 
 export interface RehumanizeParagraphResult {
+  /** The Ryne rewrite of the submitted text (paragraph OR selection).
+   *  `rewrittenText` is the selection-era name; `rewrittenParagraph`
+   *  is the same value kept for existing callers. */
+  rewrittenText: string;
   rewrittenParagraph: string;
   wordCountDelta: number;
   /** Reserved (internal estimate — never a provider-confirmed charge). */
   costUsd: number;
   mode: string;
   aiScore?: number;
+  /** Deterministic safety verdict on what was sent vs what returned. */
+  safety: RewriteCheck;
 }
 
 /**
@@ -119,14 +133,17 @@ export async function rehumanizeParagraph(input: RehumanizeInput): Promise<
     const notice = "notice" in out ? out.notice : "message" in out ? out.message : "Re-humanize cancelled.";
     return { kind: out.kind, notice, retryable: "retryable" in out ? out.retryable : undefined };
   }
+  const rewritten = out.suggestion.content;
   return {
     kind: "OK",
     result: {
-      rewrittenParagraph: out.suggestion.content,
-      wordCountDelta: countWords(out.suggestion.content) - countWords(input.paragraphText),
+      rewrittenText: rewritten,
+      rewrittenParagraph: rewritten,
+      wordCountDelta: countWords(rewritten) - countWords(input.paragraphText),
       costUsd: out.suggestion.estimatedCostUsd,
       mode: out.suggestion.mode,
       aiScore: out.suggestion.aiScore,
+      safety: checkRewrite(input.paragraphText, rewritten),
     },
   };
 }

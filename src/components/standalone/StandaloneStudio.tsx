@@ -155,8 +155,9 @@ export function StandaloneStudio() {
   }, [words, modeChosen, recommended]);
 
   const checkedText = checkTarget === "humanized" && humanized != null ? editableText : input;
+  const auditText = editableText || input;
   const detectionStale = !!report && report.text !== checkedText;
-  const auditStale = !!audit && audit.text !== editableText;
+  const auditStale = !!audit && audit.text !== auditText;
 
   const findings = report ? aggregateFindings(report.text, report.passages ?? [], report.scores ?? []) : null;
   const flaggedSentences: ParaFlaggedSentence[] = useMemo(() =>
@@ -167,9 +168,34 @@ export function StandaloneStudio() {
   const scorePills = useMemo(() => dedupeScorePills(report?.scores ?? []), [report]);
   const paras = useMemo(() => editableText.split(/\n{2,}/), [editableText]);
 
+  // Mirror of editableText so sequential selective applies in one
+  // batch each splice into the freshest base (React state would be
+  // stale between back-to-back calls).
+  const editableRef = useRef("");
+  useEffect(() => { editableRef.current = editableText; }, [editableText]);
+
+  /** A Ryne paragraph result coming from the ORIGINAL view — splices
+   *  into the humanized draft at the same index, or starts a new
+   *  draft whose untouched paragraphs are copied verbatim from the
+   *  original. Either way the workspace lands on Humanized (Active). */
+  function applySelective(i: number, newPara: string) {
+    const base = (editableRef.current || input).split(/\n{2,}/);
+    const next = [...base];
+    if (i < next.length) next[i] = newPara; else next.push(newPara);
+    const joined = next.join("\n\n");
+    editableRef.current = joined;
+    setEditableText(joined);
+    setHumanized(prev => (prev == null ? joined : prev));
+    setCheckTarget("humanized");
+    setDocView("humanized");
+    setFullTextEdit(false);
+    setAudit(null); // findings describe the pre-splice text — re-audit
+  }
+
   const resetWorkspace = () => {
     setHumanized(null); setHumanizeResult(null); setReport(null); setAudit(null);
     setLocked(new Set()); setHighlightPara(null); setFullTextEdit(false);
+    editableRef.current = "";
   };
 
   async function onUpload(e: React.ChangeEvent<HTMLInputElement>) {
@@ -261,7 +287,7 @@ export function StandaloneStudio() {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           originalText: input || undefined,
-          humanizedText: editableText,
+          humanizedText: auditText,
           context: {
             targetUniversity: ctxUniversity || undefined,
             program: ctxProgram || undefined,
@@ -275,7 +301,7 @@ export function StandaloneStudio() {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) { setAuditError(data.error || "The QA check failed — try again."); return; }
-      setAudit({ ...data, text: editableText });
+      setAudit({ ...data, text: auditText });
     } catch {
       setAuditError("Network error — the audit could not be completed.");
     } finally {
@@ -334,6 +360,87 @@ export function StandaloneStudio() {
     return n + (countWords(paras[i] ?? "") / 1000) * (models.find(m => m.id === pm)?.pricePer1kUsd ?? 0.5);
   }, 0);
 
+  // The workspace (paragraph cards + rails) opens once a humanized
+  // draft OR a detection report exists — detection alone upgrades the
+  // input into interactive Original paragraph cards so flagged
+  // paragraphs can be selectively humanized without a full run.
+  const showWorkspace = humanized != null || report != null;
+
+  /** Card 1 of the right rail — also shown pre-humanize so a counselor
+   *  can score the original before spending on a rewrite. */
+  const detectionCard = (
+    <div className="border border-dvivid-border rounded-card bg-white p-4 space-y-3">
+      <div className="flex items-center gap-2 flex-wrap">
+        <p className="text-sm font-semibold text-dvivid-text-primary">AI Detection</p>
+        {humanized != null && (
+          <div className="inline-flex p-0.5 rounded-button border border-dvivid-border" role="group" aria-label="Check which text">
+            {(["original", "humanized"] as const).map(t => (
+              <button key={t} type="button" onClick={() => setCheckTarget(t)}
+                className={`px-2 py-0.5 text-[11px] font-medium rounded-button transition-colors ${checkTarget === t ? "bg-dvivid-primary text-white" : "text-dvivid-text-secondary hover:bg-gray-50"}`}>
+                {t === "original" ? "Original" : "Humanized"}
+              </button>
+            ))}
+          </div>
+        )}
+        {detectionStale && (
+          <span className="px-1.5 py-0.5 rounded-sm bg-amber-50 border border-amber-200 text-[10px] font-semibold text-amber-700">
+            Text changed — re-run
+          </span>
+        )}
+      </div>
+
+      {scorePills.length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {scorePills.map((s) => {
+            const verdict = detectorVerdict(s);
+            return (
+              <span key={s.detector}
+                title={s.error?.message ?? s.note ?? undefined}
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-input border text-xs font-medium ${
+                  s.status === "SCORED"
+                    ? verdict === "AI" ? "border-red-300 bg-red-50 text-red-700"
+                      : verdict === "HUMAN" ? "border-dvivid-success/40 bg-dvivid-success-light text-dvivid-success"
+                      : "border-amber-300 bg-amber-50 text-amber-700"
+                    : "border-amber-300 bg-amber-50 text-amber-800"}`}>
+                {DETECTOR_NAMES[s.detector] ?? s.detector}
+                {s.status === "SCORED" && typeof s.scorePercent === "number"
+                  ? ` ${Math.round(s.scorePercent)}%`
+                  : ` · ${detectorErrorLabel(s) ?? "Not checked"}`}
+              </span>
+            );
+          })}
+        </div>
+      )}
+      {findings && findings.flaggedSentences > 0 && (
+        <p className="text-[11px] text-dvivid-text-secondary">
+          {findings.flaggedSentences} of {findings.totalSentences} sentences flagged — highlighted on the document.
+        </p>
+      )}
+
+      <button type="button" onClick={() => setDetectorsOpen(!detectorsOpen)} aria-expanded={detectorsOpen}
+        className="text-[11px] font-medium text-dvivid-text-muted hover:text-dvivid-primary">
+        {detectorsOpen ? "▾ Hide detector choices" : `+ Choose detectors (${selected.length} selected)`}
+      </button>
+      {detectorsOpen && (
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          {descriptors.filter(d => runnable.has(d.detector)).map(d => (
+            <label key={d.detector} className={`flex items-center gap-1.5 px-2 py-1 rounded-input border text-[11px] font-medium cursor-pointer ${selected.includes(d.detector) ? "border-dvivid-primary/40 bg-dvivid-primary-light text-dvivid-primary" : "border-dvivid-border-light text-dvivid-text-secondary hover:bg-gray-50"}`}>
+              <input type="checkbox" className="accent-dvivid-primary"
+                checked={selected.includes(d.detector)}
+                onChange={e => setSelected(s => e.target.checked ? [...s, d.detector] : s.filter(x => x !== d.detector))} />
+              {DETECTOR_NAMES[d.detector] ?? d.name}
+            </label>
+          ))}
+        </div>
+      )}
+
+      <SecondaryButton onClick={onCheck} disabled={checking || !selected.length || !checkedText.trim()} className="w-full">
+        {checking ? "Checking…" : report ? "Re-run Detection" : "Run AI Detection"}
+      </SecondaryButton>
+      {reportError && <p className="text-[11px] text-dvivid-error">{reportError}</p>}
+    </div>
+  );
+
   return (
     <PageContainer>
       <div className="max-w-6xl mx-auto space-y-4">
@@ -372,32 +479,37 @@ export function StandaloneStudio() {
           </span>
         </div>
 
-        {humanized == null ? (
-          /* ---------- Pre-humanize: input + CTA ---------- */
-          <div className="space-y-3">
-            <div className="border border-dvivid-border rounded-card bg-white p-4 space-y-3">
-              <div className="flex items-center justify-between flex-wrap gap-2">
-                <span className="text-sm font-semibold text-dvivid-text-primary">SOP text</span>
-                <span className="text-xs text-dvivid-text-muted">
-                  {countSentences(input)} sentences
-                </span>
+        {!showWorkspace ? (
+          /* ---------- Pre-humanize: input + CTA + detection rail ---------- */
+          <div className="grid lg:grid-cols-5 gap-4 items-start">
+            <div className="lg:col-span-3 space-y-3">
+              <div className="border border-dvivid-border rounded-card bg-white p-4 space-y-3">
+                <div className="flex items-center justify-between flex-wrap gap-2">
+                  <span className="text-sm font-semibold text-dvivid-text-primary">SOP text</span>
+                  <span className="text-xs text-dvivid-text-muted">
+                    {countSentences(input)} sentences
+                  </span>
+                </div>
+                <textarea
+                  value={input}
+                  onChange={e => { setInput(e.target.value); resetWorkspace(); }}
+                  placeholder="Paste the SOP text here — paragraphs separated by blank lines…"
+                  className="w-full min-h-[220px] px-3 py-2.5 text-sm border border-dvivid-border-light rounded-input focus-ring leading-relaxed resize-y"
+                />
+                {words > maxWords && <Notice tone="error">This text is over the {maxWords.toLocaleString()}-word limit.</Notice>}
               </div>
-              <textarea
-                value={input}
-                onChange={e => { setInput(e.target.value); resetWorkspace(); }}
-                placeholder="Paste the SOP text here — paragraphs separated by blank lines…"
-                className="w-full min-h-[220px] px-3 py-2.5 text-sm border border-dvivid-border-light rounded-input focus-ring leading-relaxed resize-y"
-              />
-              {words > maxWords && <Notice tone="error">This text is over the {maxWords.toLocaleString()}-word limit.</Notice>}
+              <FineTuneBar value={ft} onChange={setFt} mode={mode} writingDnaAvailable={!!input.trim()} />
+              <div className="flex items-center gap-3 flex-wrap">
+                <PrimaryButton onClick={onHumanize} disabled={running || !input.trim() || words > maxWords}>
+                  {running ? "Humanizing…" : "Humanize Document"}
+                </PrimaryButton>
+                {words > 500 && !modeChosen && (
+                  <p className="text-xs text-dvivid-text-muted">{(models.find(m => m.recommended)?.label ?? "Titan")} is recommended for full-length SOPs.</p>
+                )}
+              </div>
             </div>
-            <FineTuneBar value={ft} onChange={setFt} mode={mode} writingDnaAvailable={!!input.trim()} />
-            <div className="flex items-center gap-3 flex-wrap">
-              <PrimaryButton onClick={onHumanize} disabled={running || !input.trim() || words > maxWords}>
-                {running ? "Humanizing…" : "Humanize Document"}
-              </PrimaryButton>
-              {words > 500 && !modeChosen && (
-                <p className="text-xs text-dvivid-text-muted">{(models.find(m => m.recommended)?.label ?? "Titan")} is recommended for full-length SOPs.</p>
-              )}
+            <div className="lg:col-span-2 lg:sticky lg:top-4">
+              {detectionCard}
             </div>
           </div>
         ) : (
@@ -407,22 +519,26 @@ export function StandaloneStudio() {
             <div className="lg:col-span-3 space-y-3 min-w-0">
               <div className="border border-dvivid-border rounded-card bg-white">
                 <div className="flex items-center gap-2 px-3 py-2 border-b border-dvivid-border-light flex-wrap">
-                  <TabBar<DocView>
-                    tabs={[
-                      { id: "humanized", label: "Humanized (Active)" },
-                      { id: "original", label: "Original" },
-                      { id: "side", label: "Side-by-Side" },
-                    ]}
-                    value={docView} onChange={setDocView} label="Document view"
-                  />
-                  {docView === "humanized" && (
+                  {humanized != null ? (
+                    <TabBar<DocView>
+                      tabs={[
+                        { id: "humanized", label: "Humanized (Active)" },
+                        { id: "original", label: "Original" },
+                        { id: "side", label: "Side-by-Side" },
+                      ]}
+                      value={docView} onChange={setDocView} label="Document view"
+                    />
+                  ) : (
+                    <span className="px-2.5 py-1 text-xs font-semibold rounded-button bg-dvivid-primary text-white">Original (Active)</span>
+                  )}
+                  {humanized != null && docView === "humanized" && (
                     <button type="button" onClick={() => setFullTextEdit(!fullTextEdit)}
                       className={`ml-auto px-2.5 py-1 text-xs font-medium rounded-button border ${fullTextEdit ? "border-dvivid-primary/50 bg-dvivid-primary-light text-dvivid-primary" : "border-dvivid-border-light text-dvivid-text-secondary hover:text-dvivid-primary"}`}>
                       {fullTextEdit ? "Paragraph cards" : "Edit full text"}
                     </button>
                   )}
-                  <span className={`${docView === "humanized" ? "" : "ml-auto"} text-xs text-dvivid-text-muted`}>
-                    {countWords(editableText).toLocaleString()} words · Ryne {models.find(m => m.id === humanizeResult?.mode)?.label ?? humanizeResult?.mode}
+                  <span className={`${docView === "humanized" && humanized != null ? "" : "ml-auto"} text-xs text-dvivid-text-muted`}>
+                    {countWords(editableText || input).toLocaleString()} words{humanized != null ? ` · Ryne ${models.find(m => m.id === humanizeResult?.mode)?.label ?? humanizeResult?.mode}` : ""}
                   </span>
                 </div>
 
@@ -437,12 +553,22 @@ export function StandaloneStudio() {
                 )}
 
                 <div className="p-4 max-h-[70vh] overflow-y-auto">
-                  {docView === "original" && (
-                    <div className="space-y-3 text-[15px] leading-relaxed text-dvivid-text-secondary">
-                      {input.split(/\n{2,}/).map((p, i) => <p key={i} className="whitespace-pre-wrap">{p}</p>)}
-                    </div>
+                  {(docView === "original" || humanized == null) && (
+                    <ParagraphTools
+                      text={input}
+                      originalText={input}
+                      onChange={setInput}
+                      onRyneApply={applySelective}
+                      editable={false}
+                      flaggedSentences={report?.text === input ? flaggedSentences : []}
+                      locked={locked}
+                      onToggleLock={i => setLocked(s => { const n = new Set(s); n.has(i) ? n.delete(i) : n.add(i); return n; })}
+                      models={models}
+                      country={ft.country || undefined}
+                      fineTune={ft}
+                    />
                   )}
-                  {docView === "humanized" && (fullTextEdit ? (
+                  {docView === "humanized" && humanized != null && (fullTextEdit ? (
                     <textarea
                       value={editableText}
                       onChange={e => { setEditableText(e.target.value); setAudit(a => a ? { ...a } : a); }}
@@ -453,7 +579,7 @@ export function StandaloneStudio() {
                       text={editableText}
                       originalText={input}
                       onChange={setEditableText}
-                      flaggedSentences={checkTarget === "humanized" ? flaggedSentences : []}
+                      flaggedSentences={report?.text === editableText ? flaggedSentences : []}
                       findings={auditStale ? [] : (audit?.paragraphFindings ?? [])}
                       locked={locked}
                       onToggleLock={i => setLocked(s => { const n = new Set(s); n.has(i) ? n.delete(i) : n.add(i); return n; })}
@@ -463,7 +589,7 @@ export function StandaloneStudio() {
                       fineTune={ft}
                     />
                   ))}
-                  {docView === "side" && (
+                  {docView === "side" && humanized != null && (
                     <div className="grid md:grid-cols-2 gap-4">
                       <div className="space-y-3 text-sm leading-relaxed text-dvivid-text-secondary">
                         <p className="text-[10px] font-semibold uppercase tracking-wide text-dvivid-text-muted">Original</p>
@@ -482,76 +608,7 @@ export function StandaloneStudio() {
             {/* RIGHT (~40%) — sticky action rail */}
             <div className="lg:col-span-2 space-y-4 lg:sticky lg:top-4">
               {/* Card 1 — compact AI detection */}
-              <div className="border border-dvivid-border rounded-card bg-white p-4 space-y-3">
-                <div className="flex items-center gap-2 flex-wrap">
-                  <p className="text-sm font-semibold text-dvivid-text-primary">AI Detection</p>
-                  {humanized != null && (
-                    <div className="inline-flex p-0.5 rounded-button border border-dvivid-border" role="group" aria-label="Check which text">
-                      {(["original", "humanized"] as const).map(t => (
-                        <button key={t} type="button" onClick={() => setCheckTarget(t)}
-                          className={`px-2 py-0.5 text-[11px] font-medium rounded-button transition-colors ${checkTarget === t ? "bg-dvivid-primary text-white" : "text-dvivid-text-secondary hover:bg-gray-50"}`}>
-                          {t === "original" ? "Original" : "Humanized"}
-                          </button>
-                      ))}
-                    </div>
-                  )}
-                  {detectionStale && (
-                    <span className="px-1.5 py-0.5 rounded-sm bg-amber-50 border border-amber-200 text-[10px] font-semibold text-amber-700">
-                      Text changed — re-run
-                    </span>
-                  )}
-                </div>
-
-                {scorePills.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5">
-                    {scorePills.map((s) => {
-                      const verdict = detectorVerdict(s);
-                      return (
-                        <span key={s.detector}
-                          title={s.error?.message ?? s.note ?? undefined}
-                          className={`inline-flex items-center gap-1 px-2 py-1 rounded-input border text-xs font-medium ${
-                            s.status === "SCORED"
-                              ? verdict === "AI" ? "border-red-300 bg-red-50 text-red-700"
-                                : verdict === "HUMAN" ? "border-dvivid-success/40 bg-dvivid-success-light text-dvivid-success"
-                                : "border-amber-300 bg-amber-50 text-amber-700"
-                              : "border-amber-300 bg-amber-50 text-amber-800"}`}>
-                          {DETECTOR_NAMES[s.detector] ?? s.detector}
-                          {s.status === "SCORED" && typeof s.scorePercent === "number"
-                            ? ` ${Math.round(s.scorePercent)}%`
-                            : ` · ${detectorErrorLabel(s) ?? "Not checked"}`}
-                        </span>
-                      );
-                    })}
-                  </div>
-                )}
-                {findings && findings.flaggedSentences > 0 && (
-                  <p className="text-[11px] text-dvivid-text-secondary">
-                    {findings.flaggedSentences} of {findings.totalSentences} sentences flagged — highlighted on the document.
-                  </p>
-                )}
-
-                <button type="button" onClick={() => setDetectorsOpen(!detectorsOpen)} aria-expanded={detectorsOpen}
-                  className="text-[11px] font-medium text-dvivid-text-muted hover:text-dvivid-primary">
-                  {detectorsOpen ? "▾ Hide detector choices" : `+ Choose detectors (${selected.length} selected)`}
-                </button>
-                {detectorsOpen && (
-                  <div className="flex flex-wrap items-center gap-2 pt-1">
-                    {descriptors.filter(d => runnable.has(d.detector)).map(d => (
-                      <label key={d.detector} className={`flex items-center gap-1.5 px-2 py-1 rounded-input border text-[11px] font-medium cursor-pointer ${selected.includes(d.detector) ? "border-dvivid-primary/40 bg-dvivid-primary-light text-dvivid-primary" : "border-dvivid-border-light text-dvivid-text-secondary hover:bg-gray-50"}`}>
-                        <input type="checkbox" className="accent-dvivid-primary"
-                          checked={selected.includes(d.detector)}
-                          onChange={e => setSelected(s => e.target.checked ? [...s, d.detector] : s.filter(x => x !== d.detector))} />
-                        {DETECTOR_NAMES[d.detector] ?? d.name}
-                      </label>
-                    ))}
-                  </div>
-                )}
-
-                <SecondaryButton onClick={onCheck} disabled={checking || !selected.length || !checkedText.trim()} className="w-full">
-                  {checking ? "Checking…" : report ? "Re-run Detection" : "Run AI Detection"}
-                </SecondaryButton>
-                {reportError && <p className="text-[11px] text-dvivid-error">{reportError}</p>}
-              </div>
+              {detectionCard}
 
               {/* Card 2 — read-only QA advisor */}
               <QaAdvisorCard

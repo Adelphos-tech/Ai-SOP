@@ -154,10 +154,46 @@ export function wordDiff(a: string, b: string): { left: DiffToken[]; right: Diff
 
 // ---------- detail preservation ----------
 
+/** Generic academic/common words that are legitimately capitalized
+ *  mid-sentence but carry no concrete fact — a rewrite lowercasing
+ *  "University"→"university" or rewording "Masters"→"master's" never
+ *  loses a real detail, so these never flag. Specific proper names
+ *  (UCW, Sigma, NetraGuj) are not in this list and still do. */
+const GENERIC_CAPITALIZED = new Set([
+  "university", "universities", "business", "masters", "master", "bachelor", "bachelors",
+  "college", "program", "programme", "degree", "marketing", "engineering", "science",
+  "sciences", "computer", "management", "semester", "trimester", "class", "course",
+  "courses", "distinction", "merit", "school", "study", "studies", "major", "minor",
+]);
+
+/** Standard abbreviation ↔ expansion pairs — "UG" rewritten as
+ *  "undergraduate" keeps the same fact; it is not a dropped detail. */
+const ABBREV_EXPANSIONS: Record<string, string[]> = {
+  ug: ["undergraduate", "under-graduate", "under graduate"],
+  pg: ["postgraduate", "post-graduate", "post graduate"],
+  cs: ["computer science"],
+  ai: ["artificial intelligence"],
+  it: ["information technology"],
+  mba: ["master of business administration"],
+  bba: ["bachelor of business administration"],
+  gpa: ["grade point average"],
+  cgpa: ["cumulative grade point average"],
+  sop: ["statement of purpose"],
+  cv: ["curriculum vitae"],
+  ielts: ["international english language testing system"],
+  toefl: ["test of english as a foreign language"],
+  gre: ["graduate record examination", "graduate record examinations"],
+  gmat: ["graduate management admission test"],
+};
+
 /**
  * Specific details (numbers, dates, percentages and capitalised
  * names/institutions not at a sentence start) present in the original
  * but absent from the rewrite. Advisory only — shown for review.
+ * Matching is case-insensitive for names/numbers (casing alone never
+ * loses a fact), strict for ALL-CAPS acronyms (lowercased acronyms
+ * ARE a corruption) except for standard abbreviation expansions, and
+ * generic academic nouns are ignored entirely.
  */
 export function missingDetails(original: string, rewritten: string, limit = 12): string[] {
   const found = new Set<string>();
@@ -170,7 +206,19 @@ export function missingDetails(original: string, rewritten: string, limit = 12):
     });
   }
   const esc = (t: string) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const has = (t: string, caseInsensitive: boolean) =>
+    new RegExp(`(^|[^\\p{L}\\p{N}])${esc(t)}($|[^\\p{L}\\p{N}])`, caseInsensitive ? "iu" : "u").test(rewritten);
+  const rewrittenLower = rewritten.toLowerCase();
   return [...found]
-    .filter(t => !new RegExp(`(^|[^\\p{L}\\p{N}])${esc(t)}($|[^\\p{L}\\p{N}])`, "u").test(rewritten))
+    .filter(t => {
+      const lower = t.toLowerCase();
+      if (GENERIC_CAPITALIZED.has(lower)) return false;
+      if (/^\p{Lu}{2,}$/u.test(t)) {
+        // Acronym: kept verbatim (case matters), or expanded in full.
+        if (has(t, false)) return false;
+        return !(ABBREV_EXPANSIONS[lower] ?? []).some(e => rewrittenLower.includes(e));
+      }
+      return !has(t, true);
+    })
     .slice(0, limit);
 }

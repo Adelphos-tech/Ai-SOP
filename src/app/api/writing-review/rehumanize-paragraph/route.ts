@@ -23,9 +23,15 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Request body must be JSON" }, { status: 400 });
     }
 
+    const str = (v: any) => (typeof v === "string" && v.trim() ? v : undefined);
     const input = validateRehumanizeInput(body, {
       actorId: consultant.id,
-      ids: { documentId: typeof body?.documentId === "string" ? body.documentId : undefined },
+      ids: {
+        documentId: str(body?.documentId),
+        applicationId: str(body?.applicationId),
+        studentId: str(body?.studentId),
+        versionId: str(body?.versionId),
+      },
       signal: request.signal,
     });
     const out = await rehumanizeParagraph(input);

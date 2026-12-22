@@ -22,7 +22,9 @@ import {
   runDocumentHumanize, sectionIssues, SECTION_GROWTH_MAX_SHARE,
 } from "../src/lib/writing-review/document-humanizer";
 import { dedupeDetectorCards, detectorCardStatusLabel } from "../src/lib/writing-review/report-pdf";
-import { detectorErrorLabel } from "../src/lib/writing-review/detectors";
+import { detectorErrorLabel, detectorTileVisible } from "../src/lib/writing-review/detectors";
+import { missingDetails } from "../src/lib/writing-review/document-structure";
+import { checkRewrite } from "../src/lib/writing-review/fix-batch";
 import { currentDateString, dateTenseRule } from "../src/lib/ai/date-tense";
 import { buildSystemPrompt } from "../src/lib/profiler/sop-generation";
 import type { DetectorScore } from "../src/lib/writing-review/types";
@@ -220,6 +222,31 @@ async function main() {
   await check("unavailable Reilaa is kept when it is the only Ryne-family entry", () => {
     const cards = dedupeDetectorCards([score("REILAA", "UNAVAILABLE"), score("TURNITIN", "UNAVAILABLE")]);
     assert.equal(cards.length, 2); // Turnitin is a different label — never merged
+  });
+  await check("non-runnable tiles (NOT_CONNECTED/UNAVAILABLE) are hidden; scored/errored/pending stay", () => {
+    const scores = [
+      score("GPTZERO", "SCORED", 12),
+      score("REILAA", "ERROR"),
+      score("TURNITIN", "PENDING"),
+      score("QUILLBOT", "UNAVAILABLE"),
+      score("ORIGINALITY", "NOT_CONNECTED"),
+    ];
+    assert.deepEqual(scores.filter(detectorTileVisible).map(s => s.status), ["SCORED", "ERROR", "PENDING"]);
+    // PDF path: dedupe then filter — placeholders never reach the card grid.
+    const pdfCards = dedupeDetectorCards(scores).filter(detectorTileVisible);
+    assert.equal(pdfCards.length, 3);
+    assert.ok(pdfCards.every(s => s.status === "SCORED" || s.status === "ERROR" || s.status === "PENDING"));
+  });
+
+  /* ---------- D2. Fact-drop warnings ignore generic words ---------- */
+  await check("missingDetails ignores generic nouns, casing and abbrev expansions; still catches real facts", () => {
+    const orig = "I completed my UG in Business Marketing at a University in 2021 and joined Sigma Corp.";
+    const rw = "I finished my undergraduate studies in business marketing at a university in 2021 and joined Sigma Corp.";
+    assert.deepEqual(missingDetails(orig, rw), [], JSON.stringify(missingDetails(orig, rw)));
+    assert.deepEqual(checkRewrite(orig, rw), { ok: true });
+    const lost = missingDetails("I scored 8.96 with 132 credits at Sigma College in 2026.", "I did well across my program.");
+    for (const t of ["8.96", "132", "Sigma", "2026"]) assert.ok(lost.includes(t), `${t} in ${JSON.stringify(lost)}`);
+    assert.equal(checkRewrite("I scored 8.96 at Sigma College in 2026.", "I did well at college recently.").ok, false);
   });
 
   /* ---------- E. Detector error labels: counselor UI vs student PDF ---------- */
