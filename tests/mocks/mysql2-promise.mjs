@@ -496,13 +496,15 @@ async function exec(sql, params = []) {
     return [{ affectedRows: 1 }];
   }
   if (/FROM humanizer_runs WHERE \(created_by_user_id = \?/.test(s)) {
-    const [creatorId, role, ak, ak2, appId, appId2, q, like] = params;
+    const [creatorId, role, ak, ak2, appId, appId2, onlyHumanized, q, like] = params;
     const needle = String(like).replace(/%/g, "").toLowerCase();
     const rows = Object.values(store.humanizerRuns)
       .filter(r => r.created_by_user_id === creatorId || r.student_id
         || r.profiler_profile_id || r.application_id || role === "ADMIN")
       .filter(r => ak === "" || r.applicant_key === ak2)
       .filter(r => appId === "" || r.application_id === appId2)
+      .filter(r => Number(onlyHumanized) === 0
+        || (r.ryne_mode !== "detection_only" && Number(r.humanized_word_count) > 0))
       .filter(r => q === "" || String(r.applicant_name ?? "").toLowerCase().includes(needle)
         || String(r.target_university ?? "").toLowerCase().includes(needle)
         || String(r.program ?? "").toLowerCase().includes(needle))

@@ -30,6 +30,7 @@ export async function GET(request: NextRequest) {
       q: sp.get("q") ?? undefined,
       applicantKey: sp.get("applicantKey") ?? undefined,
       applicationId: sp.get("applicationId") ?? undefined,
+      onlyHumanized: sp.get("onlyHumanized") === "1",
     });
     return jsonNoStore({ runs });
   } catch (e: any) {

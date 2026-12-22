@@ -17,6 +17,7 @@ import { FineTuneBar, defaultFineTune, type FineTuneState } from "@/components/w
 import { ParagraphTools, type ParaFlaggedSentence, type ParaFinding } from "@/components/writing-studio/paragraph-tools";
 import { QaAdvisorCard, type QaAudit } from "@/components/writing-studio/qa-advisor-card";
 import { listDetectorDescriptors, detectorErrorLabel, detectorTileVisible } from "@/lib/writing-review/detectors";
+import { consumeHandoff } from "@/lib/writing-review/humanizer-handoff";
 import { aggregateFindings, detectorVerdict } from "@/lib/writing-review/report";
 import type { CorruptionWarning, DocumentHumanizeResult } from "@/lib/writing-review/document-humanizer";
 import type { RyneModelSpec } from "@/lib/writing-review/ryne-models";
@@ -143,6 +144,11 @@ export function StandaloneStudio() {
   const [applicantQ, setApplicantQ] = useState("");
   const [applicantHits, setApplicantHits] = useState<{ students: any[]; profiles: any[] }>({ students: [], profiles: [] });
   const [activeRun, setActiveRun] = useState<{ id: string; versionNumber: number } | null>(null);
+  // Deep-link/handoff linkage — a student page or profiler card that
+  // opened this tab. The badge is informational; versions still group
+  // under applicant_key exactly like a manually-picked applicant.
+  const [linkBadge, setLinkBadge] = useState<string | null>(null);
+  const linkedApplicationId = useRef<string | null>(null);
   const [saveState, setSaveState] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const [runs, setRuns] = useState<RunListItem[]>([]);
   const [historyQ, setHistoryQ] = useState("");
@@ -174,13 +180,35 @@ export function StandaloneStudio() {
       })
       .catch(e => setConfigError(e?.message || "Could not load configuration"));
     refreshRuns();
+    const params = new URLSearchParams(window.location.search);
     // Reload the exact saved document when shared/refreshed via ?run=<id>.
-    const runId = new URLSearchParams(window.location.search).get("run");
+    const runId = params.get("run");
     if (runId) void hydrateRun(runId);
-    // Smart Profiler handoff — a generated SOP sent here pre-fills the input once.
+    // Cross-tab handoff / deep links (?handoff=, ?studentId=,
+    // ?profilerProfileId=, ?applicationId=) — consume the single-use
+    // payload, pre-fill the editor, and link the applicant. No run is
+    // created until a Ryne pass actually finishes.
+    const handoffToken = params.get("handoff");
+    const payload = handoffToken ? consumeHandoff(handoffToken) : null;
+    if (payload?.text?.trim()) setInput(payload.text);
+    if (payload?.targetUniversity) setCtxUniversity(payload.targetUniversity);
+    if (payload?.program) setCtxProgram(payload.program);
+    if (payload?.country) setFt(f => ({ ...f, country: f.country || payload.country! }));
+    const studentId = payload?.studentId ?? params.get("studentId");
+    const profilerId = payload?.profilerProfileId ?? params.get("profilerProfileId");
+    const appId = payload?.applicationId ?? params.get("applicationId");
+    if (appId) linkedApplicationId.current = appId;
+    if (studentId) void linkStudent(studentId, payload?.applicantName);
+    else if (profilerId) void linkProfiler(profilerId, payload?.applicantName);
+    else if (appId) void linkApplication(appId);
+    if (handoffToken || studentId || profilerId || appId) {
+      window.history.replaceState(null, "", runId ? `/humanizer?run=${runId}` : "/humanizer");
+    }
+    // Legacy handoff (pre-token builds) — consume then drop.
     try {
       const prefill = sessionStorage.getItem("profiler_sop_draft");
-      if (prefill?.trim()) { setInput(prefill); sessionStorage.removeItem("profiler_sop_draft"); }
+      if (prefill?.trim() && !payload?.text?.trim()) setInput(prefill);
+      sessionStorage.removeItem("profiler_sop_draft");
     } catch { /* storage unavailable */ }
   }, []);
 
@@ -260,11 +288,56 @@ export function StandaloneStudio() {
   const applicantPayload = () => ({
     studentId: applicant.kind === "student" ? applicant.id : undefined,
     profilerProfileId: applicant.kind === "profiler" ? applicant.id : undefined,
+    applicationId: linkedApplicationId.current ?? undefined,
     applicantName: applicant.name.trim() || "Untitled Applicant",
     targetUniversity: ctxUniversity.trim() || undefined,
     program: ctxProgram.trim() || undefined,
     country: ft.country || undefined,
   });
+
+  /** Deep-link resolution — sets the applicant + badge and expands that
+   *  applicant's history group so prior versions show immediately.
+   *  Ownership is re-validated server-side on save. */
+  function revealApplicantHistory(applicantKey: string) {
+    setHistoryOpen(true);
+    setOpenGroups(prev => new Set(prev).add(applicantKey));
+  }
+  async function linkStudent(id: string, knownName?: string) {
+    const d = await fetch(`/api/application/student?id=${encodeURIComponent(id)}`)
+      .then(r => (r.ok ? r.json() : null)).catch(() => null);
+    const s = d?.student;
+    const name = s ? `${s.firstName ?? ""} ${s.lastName ?? ""}`.trim() : (knownName ?? "");
+    if (!s && !name) return;
+    setApplicant({ kind: "student", id, name: name || "Student" });
+    if (s?.country) setFt(f => ({ ...f, country: f.country || s.country }));
+    setLinkBadge(`Student: ${name || "linked"}`);
+    revealApplicantHistory(`student:${id}`);
+  }
+  async function linkProfiler(id: string, knownName?: string) {
+    const d = await fetch(`/api/profiler/profiles/${encodeURIComponent(id)}`)
+      .then(r => (r.ok ? r.json() : null)).catch(() => null);
+    const p = d?.profile ?? d;
+    const name = p?.candidateName ?? p?.candidate_name ?? knownName ?? "";
+    setApplicant({ kind: "profiler", id, name: name || "Profiler applicant" });
+    const uni = p?.targetUniversity ?? p?.target_university;
+    const prog = p?.targetProgram ?? p?.target_program;
+    if (uni) setCtxUniversity(c => c || String(uni));
+    if (prog) setCtxProgram(c => c || String(prog));
+    setLinkBadge(`Profiler: ${name || "linked"}`);
+    revealApplicantHistory(`profiler:${id}`);
+  }
+  async function linkApplication(id: string) {
+    // Application-only link — POST back-fills student_id + the
+    // student:<id> applicant_key, so versions still group per student.
+    const d = await fetch(`/api/application/list?applicationId=${encodeURIComponent(id)}`)
+      .then(r => (r.ok ? r.json() : null)).catch(() => null);
+    const app = d?.application ?? d?.app;
+    const name = app ? `${app.studentFirstName ?? ""} ${app.studentLastName ?? ""}`.trim() : "";
+    if (app?.studentId) { void linkStudent(app.studentId, name || undefined); return; }
+    if (app?.universityName) setCtxUniversity(c => c || app.universityName);
+    if (app?.programName) setCtxProgram(c => c || app.programName);
+    setLinkBadge("Application linked");
+  }
 
   async function refreshRuns(q = historyQ) {
     const r = await fetch(`/api/humanizer/history${q.trim() ? `?q=${encodeURIComponent(q.trim())}` : ""}`);
@@ -695,6 +768,11 @@ export function StandaloneStudio() {
               <span className="max-w-[160px] truncate">{applicant.name || "Not set"}</span>
               <span className="text-[10px]">▾</span>
             </button>
+            {linkBadge && applicant.id && (
+              <span className="absolute -top-2 left-2 px-1 rounded-sm bg-dvivid-primary text-white text-[9px] font-semibold uppercase tracking-wide whitespace-nowrap">
+                {linkBadge}
+              </span>
+            )}
             {applicantOpen && (
               <div className="absolute z-30 mt-1 w-72 border border-dvivid-border rounded-card bg-white shadow-card p-2 space-y-1.5">
                 <input autoFocus value={applicantQ} onChange={e => setApplicantQ(e.target.value)}

@@ -9,6 +9,7 @@ import {
 } from "@/components/ui";
 import { FormField, inputClass } from "@/components/ui/FormField";
 import { UniversitySelect } from "@/components/ui/UniversitySelect";
+import StudentHumanizedHistory from "@/components/students/StudentHumanizedHistory";
 
 // ============================================================
 // /students/[id] — CRM-style student workspace.
@@ -499,6 +500,9 @@ export default function StudentWorkspacePage() {
           </section>
         </div>
       )}
+
+      {/* ===== Humanized document history (saved Ryne versions) ===== */}
+      {tab === "overview" && <div className="mt-6"><StudentHumanizedHistory studentId={studentId} /></div>}
 
       {/* ===== Applications ===== */}
       {tab === "applications" && (

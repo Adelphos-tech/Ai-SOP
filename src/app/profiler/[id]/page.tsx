@@ -14,6 +14,7 @@ import {
   PageContainer, PrimaryButton, SecondaryButton, DangerButton, LoadingRows, ErrorState,
 } from "@/components/ui";
 import { calibrationDisplayBasis } from "@/lib/profiler/ielts-calibration";
+import { openHumanizerInNewTab } from "@/lib/writing-review/humanizer-handoff";
 import MergeDocumentsPanel from "@/components/profiler/MergeDocumentsPanel";
 import MoreActionsMenu from "@/components/profiler/MoreActionsMenu";
 import ProfilerStepper, { type StepperStep } from "@/components/profiler/ProfilerStepper";
@@ -44,7 +45,6 @@ const INTAKE_STATUS_TONE: Record<string, string> = {
 };
 
 const WORD_LIMITS = [600, 800, 900, 1000, 1200];
-const HUMANIZER_HANDOFF_KEY = "profiler_sop_draft";
 
 function fmtElapsed(totalSec: number): string {
   return `${Math.floor(totalSec / 60)}:${String(totalSec % 60).padStart(2, "0")}`;
@@ -621,8 +621,13 @@ export default function ProfilerDetailPage() {
   const sendToHumanizer = () => {
     const text = sopDraft ?? rec?.sopText ?? "";
     if (!text) return;
-    try { sessionStorage.setItem(HUMANIZER_HANDOFF_KEY, text); } catch { /* storage full */ }
-    router.push("/humanizer");
+    openHumanizerInNewTab({
+      text,
+      profilerProfileId: rec?.id,
+      applicantName: rec?.candidateName,
+      targetUniversity: rec?.targetUniversity ?? undefined,
+      program: rec?.targetProgram ?? undefined,
+    });
   };
 
   // ---------- merge follow-up documents ----------

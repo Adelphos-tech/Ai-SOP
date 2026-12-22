@@ -259,11 +259,12 @@ export async function createRun(consultantId: string, input: CreateRunInput): Pr
  *  server-side so the payload stays small. */
 export async function listRuns(
   consultant: Consultant,
-  opts: { q?: string; applicantKey?: string; applicationId?: string } = {},
+  opts: { q?: string; applicantKey?: string; applicationId?: string; onlyHumanized?: boolean } = {},
 ): Promise<HumanizerRunListItem[]> {
   await ensureTable();
   const applicantKey = (opts.applicantKey ?? "").trim();
   const applicationId = (opts.applicationId ?? "").trim();
+  const onlyHumanized = opts.onlyHumanized ? 1 : 0;
   const q = (opts.q ?? "").trim();
   const like = `%${q}%`;
   const [rows] = await getDbPool().execute(
@@ -276,10 +277,12 @@ export async function listRuns(
              OR profiler_profile_id IS NOT NULL OR application_id IS NOT NULL OR ? = 'ADMIN')
         AND (? = '' OR applicant_key = ?)
         AND (? = '' OR application_id = ?)
+        AND (? = 0 OR (ryne_mode <> 'detection_only' AND humanized_word_count > 0))
         AND (? = '' OR applicant_name LIKE ? OR target_university LIKE ? OR program LIKE ?)
       ORDER BY applicant_key ASC, version_number DESC
       LIMIT 500`,
-    [consultant.id, consultant.role, applicantKey, applicantKey, applicationId, applicationId, q, like, like, like],
+    [consultant.id, consultant.role, applicantKey, applicantKey, applicationId, applicationId,
+     onlyHumanized, q, like, like, like],
   );
   return (rows as any[]).map(rowToListItem);
 }
