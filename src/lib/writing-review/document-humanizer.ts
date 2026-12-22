@@ -22,10 +22,8 @@ import {
   alignRewrite, countWords, DEFAULT_SECTION_LIMITS, MAX_SECTION_WORDS, missingDetails, planSections, splitParagraphs,
   type PlannedSection, type SectionLimits,
 } from "./document-structure";
-import { proofreadBlocks, type ProofreadPatch, type ProofreadPatchSource, type ProofreadStatus } from "./post-humanize-proofread";
-import { currentDateString } from "../ai/date-tense";
 import {
-  LENGTH_LOCK_RYNE, LENGTH_LOCK_TRIM_SHARE, STRENGTH_CREATIVITY, writingDnaSnippet,
+  LENGTH_LOCK_RYNE, STRENGTH_CREATIVITY, writingDnaSnippet,
   type HumanizerFineTune,
 } from "./fine-tune";
 import { severeCorruption } from "./fix-batch";
@@ -100,14 +98,6 @@ export interface DocumentHumanizeResult {
   wordCountNotice?: string;
   /** Extra words billed by corruption retries (each booked as its own ledger operation). */
   retryBillableWords: number;
-  /** Post-humanizer surgical proofreader — patches applied after the deterministic guards. */
-  proofreadStatus: ProofreadStatus;
-  proofreadPatchesApplied: number;
-  proofreadSummary: ProofreadPatch[];
-  /** The proofread pass was skipped by an AI service error or missing
-   *  config — the humanized draft is RAW Ryne output; never silent. */
-  proofreadSkipped?: boolean;
-  proofreadWarning?: string;
 }
 
 export type DocumentHumanizeOutcome =
@@ -126,18 +116,13 @@ export interface DocumentHumanizeOptions {
   ids?: { studentId?: string; applicationId?: string; documentId?: string };
   /** Target-country English variant for Ryne settings. */
   regionalStyle?: string;
-  /** Raw target country (e.g. "Canada") — reaches the proofreader for
-   *  regional spelling even when Ryne's enum can only carry "General". */
-  country?: string;
   /** Counselor fine-tune presets — already allow-list clamped by
    *  `normalizeFineTune` upstream; mapped here to Ryne settings
-   *  (balanced only) and proofreader behavior (all modes). */
+   *  (balanced only; country/region also set regionalStyle). */
   fineTune?: HumanizerFineTune;
   signal?: AbortSignal;
   fetcher?: typeof fetch;
   limits?: SectionLimits;
-  /** Proofreader transport override (tests); defaults to the OpenAI patch source. */
-  proofreader?: ProofreadPatchSource;
 }
 
 export function estimateDocumentCostUsd(words: number, mode: RewriteMode): number {
@@ -236,8 +221,8 @@ export async function runDocumentHumanize(opts: DocumentHumanizeOptions): Promis
     const callSignal = internalAc.signal;
 
     // Fine-tune presets → concrete knobs. `settings` only reach the
-    // wire on balanced (titan/apex ignore them); country/lengthLock
-    // also steer the proofreader on every mode.
+    // wire on balanced (titan/apex ignore them). OpenAI is never asked
+    // to rewrite Ryne output — post-run QA is read-only advice.
     const ft = opts.fineTune;
     const lock = LENGTH_LOCK_RYNE[ft?.lengthLock ?? "standard"];
     const ryneTune = {
@@ -345,20 +330,11 @@ export async function runDocumentHumanize(opts: DocumentHumanizeOptions): Promis
     const settled = await settleSpend(event.id, { outcome: "OK" }).catch(() => false);
     if (!settled) await markUnknown(event.id, "SETTLEMENT_FAILED").catch(() => {});
 
-    // Surgical proofread of the joined, cleaned draft. Fail-open; headings are never editable.
-    // The proofreader gets the ORIGINAL text, today's date (tense lock)
-    // and the target locale (spelling) — never just the rewrite.
-    const slots = sections.flatMap(s => s.rewritten.map((text, p) => ({ s, p, text, editable: s.kind === "BODY" })));
-    const proof = await proofreadBlocks({
-      originalText: opts.content, blocks: slots,
-      context: {
-        currentDate: currentDateString(),
-        locale: ft?.country ?? opts.country ?? opts.regionalStyle,
-        expansionTrimShare: LENGTH_LOCK_TRIM_SHARE[ft?.lengthLock ?? "standard"],
-      },
-      signal: opts.signal, source: opts.proofreader,
-    });
-    proof.blocks.forEach((b, i) => { if (b.text !== slots[i].text) slots[i].s.rewritten[slots[i].p] = b.text; });
+    // The returned draft is Ryne output with deterministic cleanup
+    // ONLY (whitespace/punctuation, inline LaTeX unwrap — zero word
+    // mutation). OpenAI never rewrites it: the post-humanize
+    // proofreader was removed so no AI-detectable phrasing can be
+    // re-introduced; the read-only QA advisor flags issues instead.
     const content = sections.map(s => s.rewritten.join("\n\n")).join("\n\n");
     const originalWords = countWords(opts.content);
     const rewrittenWords = countWords(content);
@@ -377,15 +353,6 @@ export async function runDocumentHumanize(opts: DocumentHumanizeOptions): Promis
         corruptionWarnings: corruptionWarnings.sort((a, b) => a.sectionIndex - b.sectionIndex),
         wordCountNotice,
         retryBillableWords,
-        proofreadStatus: proof.status,
-        proofreadPatchesApplied: proof.applied.length,
-        proofreadSummary: proof.applied,
-        // A skipped polish is never silent — the draft is raw Ryne
-        // output and the counselor must know to review it carefully.
-        proofreadSkipped: proof.status === "FAILED" || proof.status === "NOT_CONFIGURED",
-        ...(proof.status === "FAILED" || proof.status === "NOT_CONFIGURED" ? {
-          proofreadWarning: "Post-humanize polish was skipped due to an AI service error — review the draft carefully before using it.",
-        } : {}),
       },
     };
   })().finally(() => inFlight.delete(fk));

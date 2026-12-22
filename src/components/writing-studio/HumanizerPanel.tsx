@@ -20,7 +20,9 @@ import {
   DETECTOR_NAMES, fmtUsd, Notice, persistReportRun, prefersReducedMotion,
   readReportRuns, ScoreBadge, TabBar, Toggle, type StudioVersion,
 } from "./shared";
-import { FineTuneBar, ParagraphPolisher, defaultFineTune, type FineTuneState } from "./fine-tune";
+import { FineTuneBar, defaultFineTune, type FineTuneState } from "./fine-tune";
+import { ParagraphTools } from "./paragraph-tools";
+import { QaAdvisorCard, type QaAudit } from "./qa-advisor-card";
 
 import type { RyneModelSpec } from "@/lib/writing-review/ryne-models";
 
@@ -82,7 +84,7 @@ export interface HumanizerPanelProps {
    *  reloads so badge, text and hash realign. */
   onVersionDrift?: () => Promise<void> | void;
   /** Application target country — labels the Region "Auto" option and
-   *  defaults the proofreader locale server-side. */
+   *  defaults the regional style + QA advisor spelling context. */
   applicationCountry?: string | null;
 }
 
@@ -97,6 +99,14 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
   const [editing, setEditing] = useState(false);
   const [fineTuning, setFineTuning] = useState(false);
   const [ft, setFt] = useState<FineTuneState>(defaultFineTune());
+  // Paragraph workspace: locked paragraphs skip batch re-humanize;
+  // the read-only QA audit advises per paragraph.
+  const [locked, setLocked] = useState<Set<number>>(new Set());
+  const [qa, setQa] = useState<(QaAudit & { text: string }) | null>(null);
+  const [qaBusy, setQaBusy] = useState(false);
+  const [qaError, setQaError] = useState("");
+  const [qaBatchBusy, setQaBatchBusy] = useState(false);
+  const [qaJump, setQaJump] = useState<number | null>(null);
   const [applied, setApplied] = useState(false);
   const [saving, setSaving] = useState(false);
   const [highlight, setHighlight] = useState(true);
@@ -118,7 +128,7 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
   const rightRefs = useRef(new Map<string, HTMLElement>());
 
   // A new saved version invalidates any draft built from the old one.
-  useEffect(() => { setResult(null); setEdited(null); setApplied(false); setEditing(false); setDraftCheck(null); }, [version.id]);
+  useEffect(() => { setResult(null); setEdited(null); setApplied(false); setEditing(false); setDraftCheck(null); setQa(null); setLocked(new Set()); }, [version.id]);
   useEffect(() => { setReportRuns(readReportRuns(documentId)); }, [documentId]);
   useEffect(() => { onDirtyChange(!!result); }, [result, onDirtyChange]);
   useEffect(() => {
@@ -264,7 +274,6 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
       const r = data.result as DocumentHumanizeResult;
       setResult(r); setEdited(null); setApplied(false); setView("humanized");
       const warnings = [
-        r.proofreadSkipped ? (r.proofreadWarning ?? "Post-humanize polish was skipped due to an AI service error — review the draft carefully before using it.") : "",
         r.wordCountNotice ?? "",
         r.structureWarnings ? `Ryne changed the paragraph structure in ${r.structureWarnings} section(s) — those are shown as whole blocks.` : "",
         r.corruptionWarnings?.length
@@ -303,6 +312,73 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
   async function copy() {
     try { await navigator.clipboard.writeText(output); setNotice({ tone: "success", text: "Humanized text copied to clipboard." }); }
     catch { setNotice({ tone: "error", text: "Copy failed — select the text manually." }); }
+  }
+
+  // ---------- Read-only QA advisor ----------
+  const applicationId = useMemo(() => {
+    try { return new URL(apiUrl, "http://x").searchParams.get("applicationId") ?? undefined; }
+    catch { return undefined; }
+  }, [apiUrl]);
+  const outputParas = useMemo(() => output.split(/\n{2,}/), [output]);
+  const qaStale = !!qa && qa.text !== output;
+  const qaBatchTargets = qa ? qa.recommendedRyneParagraphs.filter(i => i < outputParas.length && !locked.has(i)) : [];
+  const qaBatchWords = qaBatchTargets.reduce((n, i) => n + countWords(outputParas[i] ?? ""), 0);
+  const qaBatchCost = qaBatchTargets.reduce((n, i) => {
+    const action = qa?.paragraphFindings.find(f => f.paragraphIndex === i)?.recommendedAction ?? "";
+    const pm = action === "rehumanize_titan" ? "titan" : action === "rehumanize_apex" ? "apex" : "balanced";
+    return n + (countWords(outputParas[i] ?? "") / 1000) * (models.find(m => m.id === pm)?.pricePer1kUsd ?? 0.5);
+  }, 0);
+
+  async function runQa() {
+    setQaBusy(true); setQaError("");
+    try {
+      const res = await fetch("/api/writing-review/qa-audit", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          originalText: version.content,
+          humanizedText: output,
+          applicationId,
+          context: { country: ft.country || applicationCountry || undefined },
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { setQaError(data.error || "The QA check failed — try again."); return; }
+      setQa({ ...data, text: output });
+      setFineTuning(true); setEditing(false); // findings live on the paragraph cards
+    } catch {
+      setQaError("Network error — the audit could not be completed.");
+    } finally {
+      setQaBusy(false);
+    }
+  }
+
+  /** One Ryne re-humanize per recommended paragraph — sequential so
+   *  each ledger operation settles cleanly. Locked paragraphs skip. */
+  async function rehumanizeRecommended() {
+    if (!qa) return;
+    const targets = qa.recommendedRyneParagraphs.filter(i => i >= 0 && i < outputParas.length && !locked.has(i));
+    if (!targets.length) return;
+    setQaBatchBusy(true);
+    const next = [...outputParas];
+    for (const i of targets) {
+      const action = qa.paragraphFindings.find(f => f.paragraphIndex === i)?.recommendedAction ?? "";
+      const pm = action === "rehumanize_titan" ? "titan" : action === "rehumanize_apex" ? "apex" : action === "rehumanize_balanced" ? "balanced" : mode;
+      try {
+        const res = await fetch("/api/writing-review/rehumanize-paragraph", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            paragraphText: next[i], originalParagraph: splitParagraphs(version.content)[i],
+            mode: pm, fineTune: ft, country: ft.country || applicationCountry || undefined,
+            documentId, operationId: crypto.randomUUID(),
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.rewrittenParagraph) next[i] = data.rewrittenParagraph;
+      } catch { /* one paragraph failing never blocks the rest */ }
+    }
+    setEdited(next.join("\n\n"));
+    setQa(null); // findings no longer match — re-audit
+    setQaBatchBusy(false);
   }
 
   const paraCls = (key: string, linked: boolean) =>
@@ -446,12 +522,6 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
           <div className={`flex items-center justify-between gap-2 px-4 py-3 border-b rounded-t-card ${result ? "bg-dvivid-success-light/60 border-green-100" : "bg-dvivid-surface-alt border-dvivid-border-light"}`}>
             <h2 className="text-sm font-semibold text-dvivid-text-primary truncate">
               Humanized SOP {result && <span className="font-normal text-dvivid-text-muted">· Ryne {modelLabel(result.mode)}{edited !== null ? " · edited" : ""}</span>}
-              {result && result.proofreadPatchesApplied > 0 && (
-                <span className="ml-2 align-middle inline-flex px-1.5 py-0.5 rounded-sm bg-dvivid-surface-alt border border-dvivid-border-light text-[10px] font-normal text-dvivid-text-secondary"
-                  title={result.proofreadSummary.map(p => `${p.category}: "${p.find}" → "${p.replace}"`).join("\n")}>
-                  {result.proofreadPatchesApplied} grammar/fact fix{result.proofreadPatchesApplied === 1 ? "" : "es"} applied automatically
-                </span>
-              )}
             </h2>
             {result && (
               <div className="flex items-center gap-1.5 shrink-0">
@@ -500,8 +570,16 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
               <textarea value={output} onChange={e => setEdited(e.target.value)} aria-label="Edit humanized text"
                 className="w-full min-h-[50vh] text-[15px] leading-relaxed border border-dvivid-border rounded-input p-3 focus:outline-none focus-visible:shadow-focus resize-y" />
             ) : fineTuning ? (
-              <ParagraphPolisher text={output} originalText={version.content}
-                onChange={setEdited} country={ft.country || applicationCountry || undefined} />
+              <ParagraphTools text={output} originalText={version.content}
+                onChange={setEdited}
+                findings={qa && qa.text === output ? qa.paragraphFindings : []}
+                locked={locked}
+                onToggleLock={i => setLocked(s => { const n = new Set(s); n.has(i) ? n.delete(i) : n.add(i); return n; })}
+                highlightIndex={qaJump}
+                models={models}
+                country={ft.country || applicationCountry || undefined}
+                fineTune={ft}
+                extraBody={{ documentId }} />
             ) : renderColumn("right")}
           </div>
           <div className="px-4 py-2 border-t border-dvivid-border-light text-xs text-dvivid-text-muted flex flex-wrap justify-between gap-2">
@@ -513,6 +591,23 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
           </div>
         </div>
       </div>
+
+      {result && (
+        <div className="px-4 sm:px-6 -mt-2 pb-2">
+          <QaAdvisorCard
+            audit={qa}
+            busy={qaBusy}
+            stale={qaStale}
+            error={qaError}
+            onRun={runQa}
+            onJumpToParagraph={i => { setView("humanized"); setFineTuning(true); setEditing(false); setQaJump(i); setTimeout(() => setQaJump(null), 2500); }}
+            onRehumanizeRecommended={rehumanizeRecommended}
+            batchWords={qaBatchWords}
+            batchCostUsd={qaBatchCost}
+            batchBusy={qaBatchBusy}
+          />
+        </div>
+      )}
 
       {result && missing.length > 0 && (
         <div className="px-4 sm:px-6 -mt-2 pb-2">

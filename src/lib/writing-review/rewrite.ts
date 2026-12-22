@@ -40,9 +40,9 @@ export function rewriteCostUsd(text: string, mode: RewriteMode): number {
 /** Documented Ryne `settings` object — honored by `balanced` ONLY.
  *  Per https://ryne.ai/api-docs, titan and apex ignore `tone`,
  *  `purpose`, `settings` and `writingDna` entirely and use their own
- *  fixed rewrite style — they are never sent `settings` (word-count,
- *  tense and regional control for them comes from our post-humanize
- *  surgical proofreader instead). */
+ *  fixed rewrite style — they are never sent `settings` (word-count
+ *  issues surface as warnings; the read-only QA advisor flags tense,
+ *  regional and clarity problems for the counselor). */
 export interface RyneHumanizerSettings {
   creativityLevel: number;
   contextualAwareness: number;
@@ -52,6 +52,9 @@ export interface RyneHumanizerSettings {
   lengthRatio: number;
   maxLengthVariation: number;
   regionalStyle: string;
+  /** Tokens Ryne must keep verbatim (facts, names, dates) — sent only
+   *  when non-empty. */
+  preserveKeywords?: string[];
 }
 
 /** Per-call overrides — Step 2's UI sliders plug in here without
@@ -62,6 +65,8 @@ export interface RyneSettingsOptions {
   lengthRatio?: number;
   maxLengthVariation?: number;
   writingDna?: string;
+  /** Fact tokens to protect from rephrasing (balanced only). */
+  preserveKeywords?: string[];
 }
 
 /** Tuned for meaning fidelity + graduate-SOP register: lower
@@ -80,6 +85,7 @@ export function humanizerSettings(mode: RewriteMode, opts: RyneSettingsOptions =
     lengthRatio: opts.lengthRatio ?? 0.98,
     maxLengthVariation: opts.maxLengthVariation ?? 5,
     regionalStyle: opts.regionalStyle?.trim() || "General",
+    ...(opts.preserveKeywords?.length ? { preserveKeywords: opts.preserveKeywords } : {}),
   };
 }
 
@@ -123,6 +129,12 @@ export interface RewriteRequestOptions {
   regionalStyle?: string;
   /** Optional documented writingDna profile (balanced only). */
   writingDna?: string;
+  /** Balanced-only tuning overrides (creativity, length bounds) and
+   *  fact tokens Ryne must keep verbatim. */
+  creativityLevel?: number;
+  lengthRatio?: number;
+  maxLengthVariation?: number;
+  preserveKeywords?: string[];
   signal?: AbortSignal;
   fetcher?: typeof fetch;
 }
@@ -288,6 +300,8 @@ export async function runRewrite(opts: RewriteRequestOptions): Promise<RewriteOu
     const call = await callRyneHumanizer({
       text, mode, key,
       regionalStyle: opts.regionalStyle, writingDna: opts.writingDna,
+      creativityLevel: opts.creativityLevel, lengthRatio: opts.lengthRatio,
+      maxLengthVariation: opts.maxLengthVariation, preserveKeywords: opts.preserveKeywords,
       signal: opts.signal, fetcher: opts.fetcher,
     });
     if (!call.ok) {
@@ -393,6 +407,7 @@ export async function callRyneHumanizer(opts: {
   regionalStyle?: string; creativityLevel?: number; lengthRatio?: number;
   maxLengthVariation?: number;
   writingDna?: string;
+  preserveKeywords?: string[];
   signal?: AbortSignal; fetcher?: typeof fetch; timeoutMs?: number;
 }): Promise<HumanizerCall> {
   const timeoutMs = opts.timeoutMs ?? TIMEOUT_MS;

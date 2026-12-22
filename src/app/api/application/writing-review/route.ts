@@ -164,7 +164,6 @@ export async function POST(request: NextRequest) {
           documentId: url.searchParams.get("documentId") ?? undefined,
         },
         regionalStyle,
-        country: application?.country ?? undefined,
         // Counselor presets — clamped to allow-lists; the application's
         // country is the default region when the UI doesn't override.
         fineTune: normalizeFineTune(body.fineTune, { country: application?.country }),

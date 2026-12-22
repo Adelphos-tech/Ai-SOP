@@ -19,9 +19,7 @@ import { mapSentenceFindings } from "../src/lib/writing-review/ryne-client";
 import { listDetectorDescriptors, listDetectorStatuses } from "../src/lib/writing-review/detectors";
 import { segmentDocumentSentences } from "../src/lib/writing-review/segmentation";
 import { runDocumentHumanize, sectionIssues } from "../src/lib/writing-review/document-humanizer";
-import {
-  applyProofreadPatches, EDIT_BUDGET_SHARE, patchCost, PATCH_MAX_WORDS, proofreadHumanizedText,
-} from "../src/lib/writing-review/post-humanize-proofread";
+
 import { getOperationEvents } from "../src/lib/writing-review/spend-ledger";
 import {
   detectorDisplayName, generateDetectionReportPdf, sanitizeForWinAnsi, stripLeadingTitle, titleCase, wrapWithOffsets,
@@ -428,7 +426,7 @@ async function main() {
   });
 
   // ---------- section retention guard ----------
-  delete process.env.OPENAI_API_KEY; // the proofreader must never reach the network in tests
+  delete process.env.OPENAI_API_KEY; // no OpenAI path exists in document humanization
   const FACTS = [
     "I trained a Random Forest model on 93,507 labelled records collected for NetraGuj during my final year.",
     "The model cut false alarms by 30 percent and ran on a single laptop at the district office.",
@@ -474,89 +472,33 @@ async function main() {
     assert.deepEqual(out.result.corruptionWarnings.map(w => [w.kind, w.retried]), [["shrinkage", true]]);
   });
 
-  // ---------- post-humanizer proofreader ----------
+  // ---------- post-humanize determinism ----------
+  // The OpenAI proofreader was REMOVED — Ryne output comes back with
+  // only deterministic whitespace/punctuation cleanup, so no
+  // AI-detectable phrasing can be re-introduced after humanizing.
   const FILLER = Array.from({ length: 12 }, (_, i) => `Sentence ${i + 1} describes ordinary coursework and project work clearly.`).join(" ");
   const ORIGINAL_DOC = `I led the team that built the tracker. Items are filtered or rejected by the model. I earned a CGPA of 9.3/10 in my diploma. ${FILLER}`;
-  const HUMANIZED_DOC = `I lead the team that built the tracker. Items are filter/rejected by the model. I earned a percentage of 9.3/10 in my diploma. ${FILLER}`;
-  const MICRO = [
-    { find: "I lead the team", replace: "I led the team", category: "tense" },
-    { find: "are filter/rejected", replace: "are filtered or rejected", category: "grammar" },
-    { find: "a percentage of 9.3/10", replace: "a CGPA of 9.3/10", category: "fact_restore" },
-  ];
 
-  await check("proofreader: valid micro-patches (I lead → I led, filter/rejected, percentage → CGPA) are applied", async () => {
-    const r = await proofreadHumanizedText({ originalText: ORIGINAL_DOC, humanizedText: HUMANIZED_DOC, source: async () => MICRO });
-    assert.equal(r.status, "APPLIED");
-    assert.equal(r.applied.length, 3);
-    assert.ok(r.text.startsWith("I led the team that built the tracker. Items are filtered or rejected by the model. I earned a CGPA of 9.3/10"));
-    assert.ok(r.text.endsWith(FILLER)); // everything else byte-for-byte identical
-    assert.equal(patchCost("I lead the team", "I led the team"), 1);
-  });
-
-  await check("proofreader guards: >14-word patch, ambiguous/missing match, new fact, LaTeX and heading edits are rejected", () => {
-    const long = { find: "I lead the team that built the tracker. Items are filter/rejected by the model. I earned", replace: "I led a group.", category: "grammar" };
-    assert.ok(long.find.split(" ").length > PATCH_MAX_WORDS);
-    const blocks = [{ text: "STATEMENT OF PURPOSE", editable: false }, { text: HUMANIZED_DOC, editable: true }];
-    const r = applyProofreadPatches(blocks, [
-      long,
-      { find: "describes ordinary coursework", replace: "covers ordinary coursework", category: "grammar" }, // 12 matches → ambiguous
-      { find: "not in the text", replace: "x", category: "grammar" },
-      { find: "the tracker", replace: "the Stanford tracker", category: "fact_restore" },                    // new proper noun
-      { find: "9.3/10 in", replace: "$9.3/10$ in", category: "punctuation" },                                // new LaTeX
-      { find: "STATEMENT OF PURPOSE", replace: "Statement of Purpose", category: "grammar" },                 // heading
-      { find: "x", replace: "y", category: "style" },                                                          // bad category
-    ], ORIGINAL_DOC);
-    assert.deepEqual(r.applied, []);
-    assert.equal(r.skipped, 7);
-    assert.deepEqual(r.blocks, blocks);
-  });
-
-  await check("proofreader guard: cumulative edits are capped at 8% of document words", () => {
-    const L = "abcdefghij";
-    const words = Array.from({ length: 100 }, (_, i) => `t${L[Math.floor(i / 10)]}${L[i % 10]}x`); // 100 distinct, non-overlapping tokens
-    const text = words.join(" ") + ".";
-    const patches = words.map(w => ({ find: w, replace: w.replace("x", "y"), category: "grammar" }));
-    const r = applyProofreadPatches([{ text, editable: true }], patches, text);
-    assert.equal(r.applied.length, Math.floor(100 * EDIT_BUDGET_SHARE));
-    assert.ok(r.applied.length <= 8);
-  });
-
-  await check("humanizer: proofread patches land in content AND sections; summary returned for the Studio badge", async () => {
-    (globalThis.__MOCK_DB as any) = {};
-    const out = await runDocumentHumanize(base({ operationId: randomUUID(), content: `STATEMENT OF PURPOSE\n\n${ORIGINAL_DOC}`,
-      fetcher: echo({ body: () => ({ content: HUMANIZED_DOC }) }), proofreader: async () => MICRO }));
-    assert.equal(out.kind, "OK");
-    if (out.kind !== "OK") return;
-    assert.equal(out.result.proofreadStatus, "APPLIED");
-    assert.equal(out.result.proofreadPatchesApplied, 3);
-    assert.deepEqual(out.result.proofreadSummary.map(p => p.category), ["tense", "grammar", "fact_restore"]);
-    assert.ok(out.result.content.startsWith("STATEMENT OF PURPOSE\n\nI led the team"));
-    assert.equal(out.result.sections[1].rewritten[0], out.result.content.split("\n\n")[1]);
-  });
-
-  await check("humanizer: proofreader failure is fail-open — humanization still succeeds with the cleaned text", async () => {
+  await check("humanizer: content is cleaned Ryne output — zero post-humanize mutation, no OpenAI call", async () => {
     (globalThis.__MOCK_DB as any) = {};
     const out = await runDocumentHumanize(base({ operationId: randomUUID(), content: SOP,
-      fetcher: echo({ body: t => ({ content: t.replace(/\. /g, ".  ") }) }),
-      proofreader: async () => { throw new Error("timeout"); } }));
+      fetcher: echo({ body: t => ({ content: t.replace(/\. /g, ".  ") }) }) }));
     assert.equal(out.kind, "OK");
     if (out.kind !== "OK") return;
-    assert.equal(out.result.proofreadStatus, "FAILED");
-    assert.equal(out.result.proofreadPatchesApplied, 0);
-    assert.ok(!/ {2}/.test(out.result.content));
-    assert.equal(out.result.content, SOP); // echoed text, cleaned, untouched by the proofreader
+    assert.ok(!/ {2}/.test(out.result.content));          // whitespace cleanup applied
+    assert.equal(out.result.content, SOP);               // echoed text, cleaned, untouched
+    assert.ok(!("proofreadStatus" in out.result) && !("proofreadSkipped" in out.result));
   });
 
-  await check("proofreader kill switch: DISABLE_POST_HUMANIZE_PROOFREAD=true skips the call entirely", async () => {
-    process.env.DISABLE_POST_HUMANIZE_PROOFREAD = "true";
-    let called = false;
-    const r = await proofreadHumanizedText({ originalText: ORIGINAL_DOC, humanizedText: HUMANIZED_DOC, source: async () => { called = true; return MICRO; } });
-    delete process.env.DISABLE_POST_HUMANIZE_PROOFREAD;
-    assert.equal(r.status, "DISABLED");
-    assert.equal(called, false);
-    assert.equal(r.text, HUMANIZED_DOC);
-    const none = await proofreadHumanizedText({ originalText: ORIGINAL_DOC, humanizedText: HUMANIZED_DOC });
-    assert.equal(none.status, "NOT_CONFIGURED"); // no OPENAI_API_KEY → unchanged, no network
+  await check("humanizer: headings and body paragraphs pass through unchanged in structure", async () => {
+    (globalThis.__MOCK_DB as any) = {};
+    const out = await runDocumentHumanize(base({ operationId: randomUUID(), content: `STATEMENT OF PURPOSE\n\n${ORIGINAL_DOC}`,
+      fetcher: echo({ body: () => ({ content: ORIGINAL_DOC }) }) }));
+    assert.equal(out.kind, "OK");
+    if (out.kind !== "OK") return;
+    assert.ok(out.result.content.startsWith("STATEMENT OF PURPOSE\n\n"));
+    assert.equal(out.result.sections[0].kind, "HEADING");
+    assert.equal(out.result.sections[1].rewritten[0], out.result.content.split("\n\n")[1]);
   });
 
   await check("paragraph merge by provider → flagged structure change, never silent", async () => {

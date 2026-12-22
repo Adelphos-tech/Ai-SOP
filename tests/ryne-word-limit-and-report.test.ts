@@ -13,7 +13,7 @@ process.env.RYNE_PAID_CALLS_ENABLED = "1";
 process.env.RYNE_UNVERIFIED_PRICE_CEILING_USD = "5.00";
 delete process.env.RYNE_DAILY_BUDGET_USD;
 delete process.env.RYNE_TOTAL_BUDGET_USD;
-delete process.env.OPENAI_API_KEY; // proofreader must stay NOT_CONFIGURED (fail-open)
+delete process.env.OPENAI_API_KEY; // no OpenAI path exists in document humanization
 
 import {
   callRyneHumanizer, humanizerSettings, neutralizeExclamations, regionalStyleForCountry,
@@ -24,7 +24,6 @@ import {
 import { dedupeDetectorCards, detectorCardStatusLabel } from "../src/lib/writing-review/report-pdf";
 import { detectorErrorLabel } from "../src/lib/writing-review/detectors";
 import { currentDateString, dateTenseRule } from "../src/lib/ai/date-tense";
-import { proofreadSystemPrompt } from "../src/lib/writing-review/post-humanize-proofread";
 import { buildSystemPrompt } from "../src/lib/profiler/sop-generation";
 import type { DetectorScore } from "../src/lib/writing-review/types";
 
@@ -155,10 +154,8 @@ async function main() {
     // titan carries no settings — containment on premium modes is the
     // section guard + notice, not a Ryne parameter.
     assert.ok(bodies.every(b => b.settings === undefined));
-    // No OpenAI key in this suite → the polish pass must be skipped
-    // VISIBLY, never silently.
-    assert.equal(out.result.proofreadSkipped, true);
-    assert.ok(out.result.proofreadWarning);
+    // OpenAI never rewrites the draft — the result has no proofread fields.
+    assert.ok(!("proofreadSkipped" in out.result) && !("proofreadStatus" in out.result));
   });
   await check("an in-budget expansion produces no notice", async () => {
     (globalThis as any).__MOCK_DB = {};
@@ -244,50 +241,38 @@ async function main() {
     }
   });
 
-  /* ---------- F. Proofreader: surgical prompt + non-silent skip ---------- */
-  await check("proofreader failure sets proofreadSkipped + warning while returning the draft", async () => {
+  /* ---------- F. No post-humanize OpenAI rewrite ---------- */
+  await check("document humanize returns Ryne output untouched — no OpenAI pass, no proofread fields", async () => {
     (globalThis as any).__MOCK_DB = {};
     const original = Array.from({ length: 5 }, (_, i) => words(200, `q${"abcde"[i]}`)).join("\n\n");
-    const { fetcher } = capture((submitted) => `${submitted} cleanly`);
+    const { fetcher, bodies } = capture((submitted) => `${submitted} cleanly`);
     const out = await runDocumentHumanize({
       content: original, versionId: "v1", mode: "apex", confirmPaid: true,
       operationId: randomUUID(), actorId: "cons-1", ids: { documentId: "doc" },
       fetcher,
-      proofreader: async () => { throw new Error("429 credit_balance_exhausted"); },
     });
     assert.equal(out.kind, "OK");
     if (out.kind !== "OK") return;
-    assert.equal(out.result.proofreadStatus, "FAILED");
-    assert.equal(out.result.proofreadSkipped, true);
-    assert.match(out.result.proofreadWarning!, /polish was skipped/i);
-    // The paid Ryne output is never thrown away on a proofread failure.
+    // The paid Ryne output is returned as-is (deterministic cleanup only).
     assert.ok(out.result.content.includes("cleanly"));
+    assert.ok(!("proofreadStatus" in out.result));
+    assert.ok(!("proofreadSkipped" in out.result));
+    assert.ok(!("proofreadPatchesApplied" in out.result));
+    assert.ok(bodies.length > 0); // every billed call hit Ryne — there is no second model
   });
-  await check("a clean proofread run reports no skip flag", async () => {
+  await check("balanced still carries fine-tune settings to the wire without any OpenAI pass", async () => {
     (globalThis as any).__MOCK_DB = {};
     const original = Array.from({ length: 5 }, (_, i) => words(200, `s${"abcde"[i]}`)).join("\n\n");
-    const { fetcher } = capture((submitted) => submitted);
+    const { fetcher, bodies } = capture((submitted) => submitted);
     const out = await runDocumentHumanize({
       content: original, versionId: "v1", mode: "balanced", confirmPaid: true,
       operationId: randomUUID(), actorId: "cons-1", ids: { documentId: "doc" },
-      fetcher, proofreader: async () => ({ patches: [] }),
+      fetcher,
+      fineTune: { strength: "standard", lengthLock: "standard", country: "US", useWritingDna: false },
     });
     assert.equal(out.kind, "OK");
     if (out.kind !== "OK") return;
-    assert.equal(out.result.proofreadStatus, "NO_CHANGES");
-    assert.ok(!out.result.proofreadSkipped);
-    assert.equal(out.result.proofreadWarning, undefined);
-  });
-  await check("proofread prompt carries CURRENT_DATE + the surgical rule set", () => {
-    const p = proofreadSystemPrompt({ currentDate: "December 22, 2026", locale: "Canada" });
-    assert.ok(p.includes("December 22, 2026"));
-    assert.ok(/past tense/i.test(p));
-    assert.ok(/dangling references|pronouns/i.test(p));
-    assert.ok(/cleanup/.test(p)); // titan-tic + filler-trim category
-    assert.ok(/Canada/.test(p));
-    for (const cliche of ["delve", "testament", "tapestry", "pivotal", "foster"]) {
-      assert.ok(p.includes(`"${cliche}"`), cliche);
-    }
+    assert.ok(bodies.every(b => b.settings?.regionalStyle === "US"));
   });
 
   /* ---------- G. Date & tense lock ---------- */

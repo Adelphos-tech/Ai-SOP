@@ -2,7 +2,7 @@
 // POST /api/standalone-studio/humanize
 // Full-document humanization of submitted text for the standalone
 // module — the exact same runDocumentHumanize pipeline (section
-// guard, retry ledger accounting, proofreader) as the document
+// guard, retry ledger accounting, deterministic cleanup) as the document
 // Studio, just without a document row. Auth + consent + limits
 // are identical to the document route.
 // ============================================================
@@ -40,10 +40,8 @@ export async function POST(request: NextRequest) {
       operationId,
       actorId: consultant.id,
       ids: { documentId: "standalone" },
-      // Optional target-country hint (no selector on the standalone
-      // page yet — reaches the proofreader's locale check when sent).
-      country: typeof body.country === "string" ? body.country : undefined,
-      // Counselor presets — clamped to allow-lists server-side.
+      // Counselor presets — clamped to allow-lists server-side; an
+      // optional top-level country is the region default.
       fineTune: normalizeFineTune(body.fineTune, {
         country: typeof body.country === "string" ? body.country : undefined,
       }),
