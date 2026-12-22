@@ -107,7 +107,7 @@ jobs:
                    profiler-student-initial-upload analyze-resilience \
                    admin-student-database admin-users counselor-settings \
                    universities-management writing-review-spend-ledger \
-                   ryne-403-and-stale-run ryne-models ryne-word-limit-and-report humanizer-fine-tune humanizer-qa-advisor selective-humanize generation-errors-copy \
+                   ryne-403-and-stale-run ryne-models ryne-word-limit-and-report humanizer-fine-tune humanizer-qa-advisor selective-humanize humanizer-history generation-errors-copy \
                    generation-ui-terminal security-hardening; do
             echo "=== $t ==="
             npx tsx "tests/$t.test.ts"
