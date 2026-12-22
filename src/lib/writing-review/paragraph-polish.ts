@@ -14,6 +14,7 @@ import { countWords } from "./document-structure";
 
 export const PARAGRAPH_POLISH_MODEL = () => process.env.OPENAI_SOP_MODEL || "gpt-6.1-sol";
 export const PARAGRAPH_MAX_CHARS = 4_000;
+export const ORIGINAL_PARAGRAPH_MAX_CHARS = 4_000;
 export const POLISH_INSTRUCTION_MAX_CHARS = 300;
 const POLISH_TIMEOUT_MS = 60_000;
 const POLISH_MAX_OUTPUT_TOKENS = 1_500;
@@ -46,6 +47,9 @@ export function validatePolishInput(body: any): ParagraphPolishInput {
   }
   if (originalParagraph != null && typeof originalParagraph !== "string") {
     throw new ParagraphPolishInputError("originalParagraph must be a string");
+  }
+  if (typeof originalParagraph === "string" && originalParagraph.length > ORIGINAL_PARAGRAPH_MAX_CHARS) {
+    throw new ParagraphPolishInputError(`originalParagraph exceeds the ${ORIGINAL_PARAGRAPH_MAX_CHARS} character limit`);
   }
   if (!(PARAGRAPH_PRESETS as readonly string[]).includes(preset)) {
     throw new ParagraphPolishInputError(`preset must be one of: ${PARAGRAPH_PRESETS.join(", ")}`);
