@@ -18,7 +18,8 @@ import { GET as listRoute, POST as createRoute } from "../src/app/api/humanizer/
 import { GET as getRoute } from "../src/app/api/humanizer/history/[id]/route";
 import { createRun } from "../src/lib/writing-review/humanizer-history";
 import {
-  createHandoffUrl, consumeHandoff, pruneHandoffs, HANDOFF_PREFIX, HANDOFF_TTL_MS,
+  createHandoffUrl, consumeHandoff, pruneHandoffs, openHumanizerInNewTab,
+  HANDOFF_PREFIX, HANDOFF_TTL_MS,
 } from "../src/lib/writing-review/humanizer-handoff";
 
 let pass = 0, fail = 0;
@@ -135,6 +136,20 @@ async function main() {
     assert.equal(st.getItem("unrelated-key"), "keep me", "unrelated keys untouched");
     assert.equal(consumeHandoff("never-existed", st as any), null);
     assert.equal(createHandoffUrl({ text: "x" }, null as any), null, "null storage → null");
+  });
+
+  await check("handoff: window.open uses noopener,noreferrer; no-storage fallback has no text", () => {
+    const st = new FakeStorage();
+    let opened: { url?: string; target?: string; flags?: string } = {};
+    (globalThis as any).localStorage = st;         // helper default storage
+    (globalThis as any).window = { open: (u: string, t: string, f: string) => { opened = { url: u, target: t, flags: f }; } };
+    const url = openHumanizerInNewTab({ text: "sop body", studentId: STUDENT_ID });
+    assert.equal(opened.target, "_blank");
+    assert.match(opened.flags ?? "", /noopener/);
+    assert.match(opened.flags ?? "", /noreferrer/);
+    assert.ok(!url.includes("sop%20body") && !url.includes("sop body"));
+    delete (globalThis as any).localStorage;
+    delete (globalThis as any).window;
   });
 
   /* ---------- 2. onlyHumanized filter ---------- */

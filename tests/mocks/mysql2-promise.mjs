@@ -504,7 +504,8 @@ async function exec(sql, params = []) {
       .filter(r => ak === "" || r.applicant_key === ak2)
       .filter(r => appId === "" || r.application_id === appId2)
       .filter(r => Number(onlyHumanized) === 0
-        || (r.ryne_mode !== "detection_only" && Number(r.humanized_word_count) > 0))
+        || (r.ryne_mode !== "detection_only" && Number(r.humanized_word_count) > 0
+            && String(r.humanized_text ?? "") !== ""))
       .filter(r => q === "" || String(r.applicant_name ?? "").toLowerCase().includes(needle)
         || String(r.target_university ?? "").toLowerCase().includes(needle)
         || String(r.program ?? "").toLowerCase().includes(needle))

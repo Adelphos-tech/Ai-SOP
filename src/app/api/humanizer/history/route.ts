@@ -15,6 +15,7 @@ import {
 } from "@/lib/writing-review/humanizer-history";
 import { getStudent, getApplication } from "@/lib/application/application-repository";
 import { getProfilerProfile } from "@/lib/profiler/profiler-store";
+import { countryForDomain } from "@/lib/profiler/university-guidelines";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -108,7 +109,8 @@ export async function POST(request: NextRequest) {
       applicantKey, applicantName,
       targetUniversity: (body.targetUniversity ?? app?.universityName ?? profile?.target_university ?? profile?.targetUniversity) ? String(body.targetUniversity ?? app?.universityName ?? profile?.target_university ?? profile?.targetUniversity).slice(0, 255) : null,
       program: (body.program ?? app?.programName ?? profile?.target_program ?? profile?.targetProgram) ? String(body.program ?? app?.programName ?? profile?.target_program ?? profile?.targetProgram).slice(0, 255) : null,
-      country: (body.country ?? app?.country) ? String(body.country ?? app?.country).slice(0, 255) : null,
+      country: (body.country ?? app?.country ?? (profile ? countryForDomain(profile.profile?.targetUniversityDomain ?? null) : null))
+        ? String(body.country ?? app?.country ?? (profile ? countryForDomain(profile.profile?.targetUniversityDomain ?? null) : null)).slice(0, 255) : null,
       ryneMode: ryneMode as RyneRunMode,
       fineTune: body.fineTune ?? null,
       originalText, humanizedText,

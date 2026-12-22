@@ -277,7 +277,7 @@ export async function listRuns(
              OR profiler_profile_id IS NOT NULL OR application_id IS NOT NULL OR ? = 'ADMIN')
         AND (? = '' OR applicant_key = ?)
         AND (? = '' OR application_id = ?)
-        AND (? = 0 OR (ryne_mode <> 'detection_only' AND humanized_word_count > 0))
+        AND (? = 0 OR (ryne_mode <> 'detection_only' AND humanized_word_count > 0 AND humanized_text <> ''))
         AND (? = '' OR applicant_name LIKE ? OR target_university LIKE ? OR program LIKE ?)
       ORDER BY applicant_key ASC, version_number DESC
       LIMIT 500`,

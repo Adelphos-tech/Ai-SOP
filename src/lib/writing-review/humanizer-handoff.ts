@@ -117,6 +117,6 @@ export function openHumanizerInNewTab(payload: Omit<HumanizerHandoff, "createdAt
   if (payload.profilerProfileId) qs.set("profilerProfileId", payload.profilerProfileId);
   if (payload.applicationId) qs.set("applicationId", payload.applicationId);
   const url = made?.url ?? `/humanizer${qs.size ? `?${qs.toString()}` : ""}`;
-  if (typeof window !== "undefined") window.open(url, "_blank", "noopener");
+  if (typeof window !== "undefined") window.open(url, "_blank", "noopener,noreferrer");
   return url;
 }
