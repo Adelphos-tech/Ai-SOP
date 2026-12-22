@@ -21,7 +21,11 @@ import {
 import {
   runDocumentHumanize, sectionIssues, SECTION_GROWTH_MAX_SHARE,
 } from "../src/lib/writing-review/document-humanizer";
-import { dedupeDetectorCards } from "../src/lib/writing-review/report-pdf";
+import { dedupeDetectorCards, detectorCardStatusLabel } from "../src/lib/writing-review/report-pdf";
+import { detectorErrorLabel } from "../src/lib/writing-review/detectors";
+import { currentDateString, dateTenseRule } from "../src/lib/ai/date-tense";
+import { proofreadSystemPrompt } from "../src/lib/writing-review/post-humanize-proofread";
+import { buildSystemPrompt } from "../src/lib/profiler/sop-generation";
 import type { DetectorScore } from "../src/lib/writing-review/types";
 
 let pass = 0, fail = 0;
@@ -56,36 +60,61 @@ const score = (detector: DetectorScore["detector"], status: DetectorScore["statu
   ({ detector, status, scorePercent }) as DetectorScore;
 
 async function main() {
-  /* ---------- A. Ryne request settings ---------- */
-  await check("titan payload sends lengthRatio 0.92 + academic settings", async () => {
+  /* ---------- A. Ryne request settings (mode-aware per Ryne api-docs) ---------- */
+  await check("titan payload OMITS settings — Ryne ignores them on premium modes", async () => {
     const { bodies, fetcher } = capture("rewritten text");
     await callRyneHumanizer({ text: "some text", mode: "titan", key: "k", regionalStyle: "US", fetcher });
-    const s = bodies[0].settings;
-    assert.equal(s.lengthRatio, 0.92);
-    assert.ok(s.maxLengthVariation <= 8);
-    assert.equal(s.academicLevel, "Graduate");
-    assert.equal(s.formalityLevel, 75);
-    assert.equal(s.regionalStyle, "US");
+    assert.equal(bodies[0].settings, undefined);
+    assert.equal(bodies[0].humanizerMode, "titan");
   });
-  await check("balanced payload sends lengthRatio 0.98, regionalStyle defaults to General", async () => {
+  await check("apex payload OMITS settings — titan/apex use their own fixed style", async () => {
+    const { bodies, fetcher } = capture("rewritten text");
+    await callRyneHumanizer({ text: "some text", mode: "apex", key: "k", regionalStyle: "US", fetcher });
+    assert.equal(bodies[0].settings, undefined);
+  });
+  await check("balanced payload sends the tuned fidelity settings + valid regionalStyle enum", async () => {
     const { bodies, fetcher } = capture("rewritten text");
     await callRyneHumanizer({ text: "some text", mode: "balanced", key: "k", fetcher });
     const s = bodies[0].settings;
+    assert.equal(s.creativityLevel, 45);
+    assert.equal(s.contextualAwareness, 95);
+    assert.equal(s.idiomFrequency, 15);
+    assert.equal(s.academicLevel, "Graduate");
+    assert.equal(s.formalityLevel, 75);
     assert.equal(s.lengthRatio, 0.98);
     assert.equal(s.maxLengthVariation, 5);
-    assert.equal(s.regionalStyle, "General");
+    assert.ok(["US", "UK", "AU", "General"].includes(s.regionalStyle));
+    assert.equal(s.regionalStyle, "General"); // no country supplied
   });
-  await check("humanizerSettings — apex behaves like titan; unknown ids fall back like the pipeline", () => {
-    assert.equal(humanizerSettings("apex").lengthRatio, 0.92);
+  await check("balanced honors Step-2-style overrides (creativityLevel / lengthRatio / regionalStyle / writingDna)", async () => {
+    const { bodies, fetcher } = capture("rewritten text");
+    await callRyneHumanizer({
+      text: "some text", mode: "balanced", key: "k",
+      creativityLevel: 60, lengthRatio: 0.9, regionalStyle: "UK", writingDna: "dna-blob", fetcher,
+    });
+    const s = bodies[0].settings;
+    assert.equal(s.creativityLevel, 60);
+    assert.equal(s.lengthRatio, 0.9);
+    assert.equal(s.regionalStyle, "UK");
+    assert.equal(s.maxLengthVariation, 5); // the containment bound stays fixed
+    assert.equal(bodies[0].writingDna, "dna-blob");
+  });
+  await check("humanizerSettings — null for premium modes, tuned set for balanced + pipeline fallback", () => {
+    assert.equal(humanizerSettings("titan"), null);
+    assert.equal(humanizerSettings("apex"), null);
     assert.equal(humanizerSettings("balanced").lengthRatio, 0.98);
     // normalizeRyneModel falls back to the default (balanced) for
     // unregistered ids — same fallback the rest of the pipeline applies.
     assert.equal(humanizerSettings("nova-x").lengthRatio, 0.98);
   });
-  await check("regionalStyleForCountry — US variants map to US, others General", () => {
+  await check("regionalStyleForCountry — Ryne enum only: US/UK/AU/General", () => {
     for (const c of ["US", "USA", "United States", "United States of America"]) {
       assert.equal(regionalStyleForCountry(c), "US", c);
     }
+    for (const c of ["UK", "United Kingdom", "England"]) {
+      assert.equal(regionalStyleForCountry(c), "UK", c);
+    }
+    assert.equal(regionalStyleForCountry("Australia"), "AU");
     for (const c of ["Germany", "Canada", "", null, undefined]) {
       assert.equal(regionalStyleForCountry(c), "General", String(c));
     }
@@ -123,7 +152,13 @@ async function main() {
     );
     const bodySections = out.result.sections.filter(s => s.kind === "BODY").length;
     assert.equal(bodies.length, bodySections, "expansion must not trigger a paid retry call");
-    assert.ok(bodies.every(b => b.settings?.lengthRatio === 0.92 && b.settings?.maxLengthVariation === 5));
+    // titan carries no settings — containment on premium modes is the
+    // section guard + notice, not a Ryne parameter.
+    assert.ok(bodies.every(b => b.settings === undefined));
+    // No OpenAI key in this suite → the polish pass must be skipped
+    // VISIBLY, never silently.
+    assert.equal(out.result.proofreadSkipped, true);
+    assert.ok(out.result.proofreadWarning);
   });
   await check("an in-budget expansion produces no notice", async () => {
     (globalThis as any).__MOCK_DB = {};
@@ -184,6 +219,88 @@ async function main() {
   await check("unavailable Reilaa is kept when it is the only Ryne-family entry", () => {
     const cards = dedupeDetectorCards([score("REILAA", "UNAVAILABLE"), score("TURNITIN", "UNAVAILABLE")]);
     assert.equal(cards.length, 2); // Turnitin is a different label — never merged
+  });
+
+  /* ---------- E. Detector error labels: counselor UI vs student PDF ---------- */
+  await check("UI labels map error codes to actionable text; PDF stays neutral", () => {
+    const withErr = (code: string): DetectorScore =>
+      ({ detector: "GPTZERO", status: "ERROR", error: { code, message: "provider detail" } }) as any;
+    assert.equal(detectorErrorLabel(withErr("INSUFFICIENT_CREDITS")), "Credits exhausted — contact admin");
+    assert.equal(detectorErrorLabel(withErr("UPGRADE_REQUIRED")), "Plan upgrade required");
+    assert.equal(detectorErrorLabel(withErr("FORBIDDEN")), "Provider access issue — contact admin");
+    assert.equal(detectorErrorLabel(withErr("PROVIDER_ERROR")), "Provider error — retry");
+    assert.equal(detectorErrorLabel(score("GPTZERO", "UNAVAILABLE")), "Not checked");
+    assert.equal(detectorErrorLabel(score("GPTZERO", "SCORED", 12)), null);
+    // Student-facing PDF: neutral copy, zero billing/internal wording.
+    assert.equal(detectorCardStatusLabel(withErr("INSUFFICIENT_CREDITS")), "Temporarily unavailable");
+    assert.equal(detectorCardStatusLabel(withErr("PROVIDER_ERROR")), "Temporarily unavailable");
+    assert.equal(detectorCardStatusLabel(score("TURNITIN", "UNAVAILABLE")), "Not checked");
+    for (const c of ["INSUFFICIENT_CREDITS", "UPGRADE_REQUIRED", "PROVIDER_ERROR"]) {
+      assert.ok(!/credit|billing|plan|upgrade|ryne/i.test(detectorCardStatusLabel(withErr(c))), c);
+    }
+  });
+
+  /* ---------- F. Proofreader: surgical prompt + non-silent skip ---------- */
+  await check("proofreader failure sets proofreadSkipped + warning while returning the draft", async () => {
+    (globalThis as any).__MOCK_DB = {};
+    const original = Array.from({ length: 5 }, (_, i) => words(200, `q${"abcde"[i]}`)).join("\n\n");
+    const { fetcher } = capture((submitted) => `${submitted} cleanly`);
+    const out = await runDocumentHumanize({
+      content: original, versionId: "v1", mode: "apex", confirmPaid: true,
+      operationId: randomUUID(), actorId: "cons-1", ids: { documentId: "doc" },
+      fetcher,
+      proofreader: async () => { throw new Error("429 credit_balance_exhausted"); },
+    });
+    assert.equal(out.kind, "OK");
+    if (out.kind !== "OK") return;
+    assert.equal(out.result.proofreadStatus, "FAILED");
+    assert.equal(out.result.proofreadSkipped, true);
+    assert.match(out.result.proofreadWarning!, /polish was skipped/i);
+    // The paid Ryne output is never thrown away on a proofread failure.
+    assert.ok(out.result.content.includes("cleanly"));
+  });
+  await check("a clean proofread run reports no skip flag", async () => {
+    (globalThis as any).__MOCK_DB = {};
+    const original = Array.from({ length: 5 }, (_, i) => words(200, `s${"abcde"[i]}`)).join("\n\n");
+    const { fetcher } = capture((submitted) => submitted);
+    const out = await runDocumentHumanize({
+      content: original, versionId: "v1", mode: "balanced", confirmPaid: true,
+      operationId: randomUUID(), actorId: "cons-1", ids: { documentId: "doc" },
+      fetcher, proofreader: async () => ({ patches: [] }),
+    });
+    assert.equal(out.kind, "OK");
+    if (out.kind !== "OK") return;
+    assert.equal(out.result.proofreadStatus, "NO_CHANGES");
+    assert.ok(!out.result.proofreadSkipped);
+    assert.equal(out.result.proofreadWarning, undefined);
+  });
+  await check("proofread prompt carries CURRENT_DATE + the surgical rule set", () => {
+    const p = proofreadSystemPrompt({ currentDate: "December 22, 2026", locale: "Canada" });
+    assert.ok(p.includes("December 22, 2026"));
+    assert.ok(/past tense/i.test(p));
+    assert.ok(/dangling references|pronouns/i.test(p));
+    assert.ok(/cleanup/.test(p)); // titan-tic + filler-trim category
+    assert.ok(/Canada/.test(p));
+    for (const cliche of ["delve", "testament", "tapestry", "pivotal", "foster"]) {
+      assert.ok(p.includes(`"${cliche}"`), cliche);
+    }
+  });
+
+  /* ---------- G. Date & tense lock ---------- */
+  await check("dateTenseRule anchors on today and forbids past-end-date future tense", () => {
+    const today = currentDateString();
+    assert.match(today, /^\w+ \d{1,2}, \d{4}$/);
+    const rule = dateTenseRule(today);
+    assert.ok(rule.includes(`today is ${today}`));
+    assert.ok(/past tense/i.test(rule));
+    assert.ok(/NEVER future tense/i.test(rule));
+    assert.ok(/awarded/i.test(rule));
+  });
+  await check("profiler SOP system prompt injects the live date + tense lock", () => {
+    const sys = buildSystemPrompt(null, null, null);
+    assert.ok(sys.includes("DATE & TENSE LOCK"));
+    assert.ok(sys.includes(currentDateString()));
+    assert.ok(/NEVER future tense/i.test(sys));
   });
 
   console.log(`\n${pass} passed, ${fail} failed`);

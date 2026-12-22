@@ -23,6 +23,7 @@ import {
   type PlannedSection, type SectionLimits,
 } from "./document-structure";
 import { proofreadBlocks, type ProofreadPatch, type ProofreadPatchSource, type ProofreadStatus } from "./post-humanize-proofread";
+import { currentDateString } from "../ai/date-tense";
 import { severeCorruption } from "./fix-batch";
 import { normalizeRyneModel, ryneModelPricePer1k } from "./ryne-models";
 import { collapseHorizontalWhitespace, stripInlineLatexMath } from "../ai/plain-text";
@@ -99,6 +100,10 @@ export interface DocumentHumanizeResult {
   proofreadStatus: ProofreadStatus;
   proofreadPatchesApplied: number;
   proofreadSummary: ProofreadPatch[];
+  /** The proofread pass was skipped by an AI service error or missing
+   *  config — the humanized draft is RAW Ryne output; never silent. */
+  proofreadSkipped?: boolean;
+  proofreadWarning?: string;
 }
 
 export type DocumentHumanizeOutcome =
@@ -117,6 +122,9 @@ export interface DocumentHumanizeOptions {
   ids?: { studentId?: string; applicationId?: string; documentId?: string };
   /** Target-country English variant for Ryne settings. */
   regionalStyle?: string;
+  /** Raw target country (e.g. "Canada") — reaches the proofreader for
+   *  regional spelling even when Ryne's enum can only carry "General". */
+  country?: string;
   signal?: AbortSignal;
   fetcher?: typeof fetch;
   limits?: SectionLimits;
@@ -315,8 +323,14 @@ export async function runDocumentHumanize(opts: DocumentHumanizeOptions): Promis
     if (!settled) await markUnknown(event.id, "SETTLEMENT_FAILED").catch(() => {});
 
     // Surgical proofread of the joined, cleaned draft. Fail-open; headings are never editable.
+    // The proofreader gets the ORIGINAL text, today's date (tense lock)
+    // and the target locale (spelling) — never just the rewrite.
     const slots = sections.flatMap(s => s.rewritten.map((text, p) => ({ s, p, text, editable: s.kind === "BODY" })));
-    const proof = await proofreadBlocks({ originalText: opts.content, blocks: slots, signal: opts.signal, source: opts.proofreader });
+    const proof = await proofreadBlocks({
+      originalText: opts.content, blocks: slots,
+      context: { currentDate: currentDateString(), locale: opts.country ?? opts.regionalStyle },
+      signal: opts.signal, source: opts.proofreader,
+    });
     proof.blocks.forEach((b, i) => { if (b.text !== slots[i].text) slots[i].s.rewritten[slots[i].p] = b.text; });
     const content = sections.map(s => s.rewritten.join("\n\n")).join("\n\n");
     const originalWords = countWords(opts.content);
@@ -339,6 +353,12 @@ export async function runDocumentHumanize(opts: DocumentHumanizeOptions): Promis
         proofreadStatus: proof.status,
         proofreadPatchesApplied: proof.applied.length,
         proofreadSummary: proof.applied,
+        // A skipped polish is never silent — the draft is raw Ryne
+        // output and the counselor must know to review it carefully.
+        proofreadSkipped: proof.status === "FAILED" || proof.status === "NOT_CONFIGURED",
+        ...(proof.status === "FAILED" || proof.status === "NOT_CONFIGURED" ? {
+          proofreadWarning: "Post-humanize polish was skipped due to an AI service error — review the draft carefully before using it.",
+        } : {}),
       },
     };
   })().finally(() => inFlight.delete(fk));

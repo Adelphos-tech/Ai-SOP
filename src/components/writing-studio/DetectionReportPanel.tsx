@@ -12,7 +12,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { PrimaryButton, SecondaryButton } from "@/components/ui";
 import type { DetectionResult, DetectorId, DetectorScore } from "@/lib/writing-review/types";
-import { listDetectorDescriptors, getDetectorLogoPath } from "@/lib/writing-review/detectors";
+import { listDetectorDescriptors, getDetectorLogoPath, detectorErrorLabel } from "@/lib/writing-review/detectors";
 import {
   aggregateFindings, applySpanEdits, detectorVerdict, isReportOutdated,
   type ReportRun, type SentenceFinding, type SpanEdit,
@@ -61,9 +61,9 @@ function DetectorResultCard({ s }: { s: DetectorScore }) {
           {v ? VERDICT[v].label : s.classification || "Scored"}
         </span>
       ) : s.status === "ERROR" ? (
-        <span className="text-[11px] font-semibold text-dvivid-error">Provider not responding</span>
+        <span className="text-[11px] font-semibold text-dvivid-error">{detectorErrorLabel(s) ?? "Provider error — retry"}</span>
       ) : (
-        <span className="text-[11px] font-semibold text-dvivid-text-secondary">Unavailable</span>
+        <span className="text-[11px] font-semibold text-dvivid-text-secondary">Not checked</span>
       )}
       <span className="text-[10px] text-dvivid-text-muted text-center leading-tight line-clamp-3" title={s.error?.message ?? s.note}>
         {s.status === "SCORED"
@@ -510,6 +510,13 @@ export default function DetectionReportPanel({ version, config, apiUrl, pdfUrl, 
             )}
             {saveNotice && !outdated && <Notice tone="success">{saveNotice}</Notice>}
             {active.id === "demo" && <Notice tone="info">Demo report: labeled local fixture, not real detector output.</Notice>}
+            {runScores.length > 0 && runScores.every(s => s.status === "ERROR") && (
+              <Notice tone="error">
+                Every requested detector failed to respond. {runScores.some(s => s.error?.code === "INSUFFICIENT_CREDITS" || s.error?.code === "UPGRADE_REQUIRED")
+                  ? "The detection provider account is out of credits — contact an admin to top it up, then retry."
+                  : "This is usually temporary — wait a moment and click Run Report again."}
+              </Notice>
+            )}
             <div className="bg-white border border-dvivid-border rounded-card shadow-card p-4 sm:p-6">
               <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 2xl:grid-cols-6 gap-3">
                 <div className="col-span-2 sm:col-span-1 border border-dvivid-border rounded-card p-3 bg-dvivid-surface-alt">

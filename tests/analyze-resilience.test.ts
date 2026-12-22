@@ -250,6 +250,49 @@ async function main() {
     assert.equal(autopilotStateFor(rec), "analysis_failed");
   });
 
+  /* ---------- OpenAI quota 429s fast-fail (no retry burn) ---------- */
+  await check("a 429 credit_balance_exhausted is NOT retried — fails fast", async () => {
+    let call = 0;
+    client.responses = { create: async () => {
+      call++;
+      if (call === 2) throw Object.assign(
+        new Error("429 You have no credits remaining or exceeded your current quota"),
+        { status: 429, code: "credit_balance_exhausted" });
+      return ok(call === 1 ? EXTRACTION : synthesis());
+    } };
+    const res = await analyze(req("/api/profiler/analyze", authed({ method: "POST", body: uploadForm() })));
+    assert.equal(res.status, 500);
+    assert.equal(call, 2, "Stage A once + Stage B once — the quota 429 must not consume the retry");
+  });
+
+  await check("a 429 insufficient_quota (error.type) is NOT retried either", async () => {
+    let call = 0;
+    client.responses = { create: async () => {
+      call++;
+      if (call === 2) throw Object.assign(
+        new Error("429 quota exceeded"),
+        { status: 429, error: { type: "insufficient_quota" } });
+      return ok(call === 1 ? EXTRACTION : synthesis());
+    } };
+    const res = await analyze(req("/api/profiler/analyze", authed({ method: "POST", body: uploadForm() })));
+    assert.equal(res.status, 500);
+    assert.equal(call, 2);
+  });
+
+  await check("an ordinary 429 rate limit still uses the one transient retry", async () => {
+    let call = 0;
+    client.responses = { create: async () => {
+      call++;
+      if (call === 2) throw Object.assign(new Error("429 rate limit reached"), { status: 429 });
+      return ok(call === 1 ? EXTRACTION : synthesis("Rate Limit Survivor"));
+    } };
+    const res = await analyze(req("/api/profiler/analyze", authed({ method: "POST", body: uploadForm() })));
+    assert.equal(res.status, 201);
+    assert.equal(call, 3, "Stage A once + Stage B twice (transient retry)");
+    const { profile } = await res.json();
+    assert.equal(profile.candidateName, "Rate Limit Survivor");
+  });
+
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);
 }

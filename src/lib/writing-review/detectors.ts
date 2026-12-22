@@ -172,6 +172,19 @@ export function ryneRewriteStatus(): RewriteProviderStatus {
   };
 }
 
+/** Short counselor-facing label for a non-scored tile. Distinguishes
+ *  billing failures and provider errors from detectors that simply
+ *  were not run — the raw provider detail stays in the tooltip. */
+export function detectorErrorLabel(s: DetectorScore): string | null {
+  if (s.status === "SCORED") return null;
+  if (s.status !== "ERROR") return "Not checked";
+  const code = s.error?.code ?? "";
+  if (code === "INSUFFICIENT_CREDITS") return "Credits exhausted — contact admin";
+  if (code === "UPGRADE_REQUIRED") return "Plan upgrade required";
+  if (code === "AUTH_ERROR" || code === "FORBIDDEN") return "Provider access issue — contact admin";
+  return "Provider error — retry";
+}
+
 /** Friendly public-facing name for each detector — shared by the
  *  live UI and the PDF generator so raw ids like `REILAA` never
  *  leak to students. */

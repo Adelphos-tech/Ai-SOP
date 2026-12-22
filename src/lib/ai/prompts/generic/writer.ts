@@ -2,6 +2,7 @@ import { ResponseComponent, FacultyAlignment } from "@/lib/requirements/generati
 import type { ComponentEvidencePacket } from "../../component-evidence-packet";
 import { HUMAN_CADENCE_RULES, NARRATIVE_QUALITY_RULES, PLAIN_TEXT_RULE } from "./human-cadence";
 import { withSafetyBlock } from "../prompt-safety-block";
+import { dateTenseRule } from "../../date-tense";
 import { formatComponentRequirements } from "./component-requirements";
 import { resolveLengthContext, describeLengthContext } from "../../length-context";
 
@@ -183,6 +184,9 @@ CRITICAL RULES:
 - Page constraints are physical rendering constraints — do NOT convert pages to word counts.
 - Word and character constraints are exact — do NOT exceed them.
 ${hasApprovedFaculty ? `- Approved faculty: ${facultyNames}. Reference them only as approved. Do NOT claim contact, supervision, or lab placement.` : "- No approved faculty for this application."}
+
+${dateTenseRule()}
+
 ${closedWorldRules}
 
 ${NARRATIVE_QUALITY_RULES}

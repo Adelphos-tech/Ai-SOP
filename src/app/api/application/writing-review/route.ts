@@ -163,6 +163,7 @@ export async function POST(request: NextRequest) {
           documentId: url.searchParams.get("documentId") ?? undefined,
         },
         regionalStyle,
+        country: application?.country ?? undefined,
         signal: request.signal,
       });
       switch (out.kind) {

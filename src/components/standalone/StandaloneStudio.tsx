@@ -12,7 +12,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { PageContainer, PrimaryButton, SecondaryButton } from "@/components/ui";
 import { Notice, TabBar, Gauge, fmtUsd, DETECTOR_NAMES } from "@/components/writing-studio/shared";
-import { listDetectorDescriptors, getDetectorLogoPath } from "@/lib/writing-review/detectors";
+import { listDetectorDescriptors, getDetectorLogoPath, detectorErrorLabel } from "@/lib/writing-review/detectors";
 import { aggregateFindings, detectorVerdict, type ReportRun } from "@/lib/writing-review/report";
 import type { CorruptionWarning, DocumentHumanizeResult } from "@/lib/writing-review/document-humanizer";
 import type { RyneModelSpec } from "@/lib/writing-review/ryne-models";
@@ -298,6 +298,11 @@ export function StandaloneStudio() {
                       </span>
                     )}
                   </div>
+                  {humanizeResult?.proofreadSkipped && (
+                    <Notice tone="warning">
+                      {humanizeResult.proofreadWarning ?? "Post-humanize polish was skipped due to an AI service error — review the draft carefully before using it."}
+                    </Notice>
+                  )}
                   {(humanizeResult?.wordCountNotice || (humanizeResult?.corruptionWarnings?.length ?? 0) > 0) && (
                     <Notice tone="warning">
                       {humanizeResult?.wordCountNotice ? `${humanizeResult.wordCountNotice} ` : ""}
@@ -366,6 +371,13 @@ export function StandaloneStudio() {
 
             {report && (
               <div className="space-y-4">
+                {(report.scores ?? []).length > 0 && (report.scores ?? []).every((s: any) => s.status === "ERROR") && (
+                  <Notice tone="error">
+                    Every requested detector failed to respond. {(report.scores ?? []).some((s: any) => s.error?.code === "INSUFFICIENT_CREDITS" || s.error?.code === "UPGRADE_REQUIRED")
+                      ? "The detection provider account is out of credits — contact an admin to top it up, then retry."
+                      : "This is usually temporary — wait a moment and run the report again."}
+                  </Notice>
+                )}
                 <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">
                   {(report.scores ?? []).map((s: any) => {
                     const verdict = detectorVerdict(s);
@@ -375,10 +387,10 @@ export function StandaloneStudio() {
                         <img src={logo} alt="" className="w-8 h-8 object-contain" onError={e => { (e.target as HTMLImageElement).style.display = "none"; }} />
                         <div className="flex-1 min-w-0">
                           <p className="text-sm font-semibold text-dvivid-text-primary">{DETECTOR_NAMES[s.detector as DetectorId] ?? s.detector}</p>
-                          <p className="text-xs text-dvivid-text-muted">
+                          <p className="text-xs text-dvivid-text-muted" title={s.error?.message ?? undefined}>
                             {s.status === "SCORED"
                               ? (verdict ? `${verdict === "AI" ? "Likely AI" : verdict === "HUMAN" ? "Likely human" : "Mixed"}` : "Scored")
-                              : s.status === "ERROR" ? `Failed — ${s.error?.message ?? "provider error"}` : s.status}
+                              : s.status === "ERROR" ? (detectorErrorLabel(s) ?? "Provider error — retry") : "Not checked"}
                           </p>
                         </div>
                         <Gauge percent={s.status === "SCORED" ? s.scorePercent : undefined} size={52} />

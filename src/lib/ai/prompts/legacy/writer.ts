@@ -1,5 +1,6 @@
 import { AiInput } from "../../pipeline/build-ai-input";
 import { PlannerOutput } from "../../types";
+import { dateTenseRule } from "../../date-tense";
 
 export function buildWriterPrompt(input: AiInput, plan: PlannerOutput, wordRange: { min: number; max: number }): { system: string; user: string } {
   const wp = input.writingPreferences;
@@ -35,6 +36,8 @@ CRITICAL RULES:
 - Do NOT use markdown, headings, bold text, bullet points, numbered lists, or a title like "Statement of Purpose".
 - Do NOT include "Here is your SOP" or any commentary.
 - Return ONLY the SOP text in professional paragraphs.
+
+${dateTenseRule()}
 
 WRITING LEVEL: ${levelInstructions[wp.level] || levelInstructions["Natural Professional"]}
 

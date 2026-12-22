@@ -37,34 +37,61 @@ export function rewriteCostUsd(text: string, mode: RewriteMode): number {
   return (words / 1000) * ryneModelPricePer1k(mode);
 }
 
-/** Documented Ryne `settings` object — explicit length + register
- *  controls so a pass stays within ~±5–8% of the input word count
- *  instead of drifting to Ryne's wide defaults (observed +32% on a
- *  1,000-word SOP). */
+/** Documented Ryne `settings` object — honored by `balanced` ONLY.
+ *  Per https://ryne.ai/api-docs, titan and apex ignore `tone`,
+ *  `purpose`, `settings` and `writingDna` entirely and use their own
+ *  fixed rewrite style — they are never sent `settings` (word-count,
+ *  tense and regional control for them comes from our post-humanize
+ *  surgical proofreader instead). */
 export interface RyneHumanizerSettings {
-  lengthRatio: number;
-  maxLengthVariation: number;
+  creativityLevel: number;
+  contextualAwareness: number;
+  idiomFrequency: number;
   academicLevel: string;
   formalityLevel: number;
+  lengthRatio: number;
+  maxLengthVariation: number;
   regionalStyle: string;
 }
 
-/** Premium rewriters (titan/apex and auto-discovered models) expand
- *  more aggressively → tighter ratio; Balanced stays near 1.0. */
-export function humanizerSettings(mode: RewriteMode, regionalStyle?: string): RyneHumanizerSettings {
+/** Per-call overrides — Step 2's UI sliders plug in here without
+ *  another backend refactor. */
+export interface RyneSettingsOptions {
+  creativityLevel?: number;
+  regionalStyle?: string;
+  lengthRatio?: number;
+  writingDna?: string;
+}
+
+/** Tuned for meaning fidelity + graduate-SOP register: lower
+ *  creativity than Ryne's 70 default so facts and tense survive,
+ *  higher contextual awareness than the 80 default so cross-sentence
+ *  references don't break, low idiom frequency against casual filler,
+ *  and a tight length band (~±5–8%) around the input word count. */
+export function humanizerSettings(mode: RewriteMode, opts: RyneSettingsOptions = {}): RyneHumanizerSettings | null {
+  if (normalizeRyneModel(mode) !== "balanced") return null;
   return {
-    lengthRatio: normalizeRyneModel(mode) === "balanced" ? 0.98 : 0.92,
-    maxLengthVariation: 5,
+    creativityLevel: opts.creativityLevel ?? 45,
+    contextualAwareness: 95,
+    idiomFrequency: 15,
     academicLevel: "Graduate",
     formalityLevel: 75,
-    regionalStyle: regionalStyle?.trim() || "General",
+    lengthRatio: opts.lengthRatio ?? 0.98,
+    maxLengthVariation: 5,
+    regionalStyle: opts.regionalStyle?.trim() || "General",
   };
 }
 
-/** regionalStyle for a target country — US applications get American
- *  English, everything else stays neutral. */
+/** regionalStyle for a target country — Ryne-valid enum values only:
+ *  "US", "UK", "AU", "General". Canada and anything unmapped fall back
+ *  to "General" (the exact country still reaches our proofreader for
+ *  regional spelling enforcement). */
 export function regionalStyleForCountry(country?: string | null): string {
-  return !!country && /united states|^u\.?s\.?a?\.?$|america/i.test(country.trim()) ? "US" : "General";
+  const c = (country ?? "").trim();
+  if (/united states|america|^u\.?s\.?a?\.?$/i.test(c)) return "US";
+  if (/united kingdom|britain|england|scotland|wales|northern ireland|^u\.?k\.?$/i.test(c)) return "UK";
+  if (/australia/i.test(c)) return "AU";
+  return "General";
 }
 
 /** Titan/Apex occasionally emit shorthand "!" artifacts — out of
@@ -87,8 +114,10 @@ export interface RewriteRequestOptions {
   actorId?: string | null;
   /** Authorization context recorded on the ledger event. */
   ids?: { studentId?: string; applicationId?: string; documentId?: string; versionId?: string };
-  /** Target-country English variant for Ryne settings. */
+  /** Target-country English variant for Ryne settings (balanced only). */
   regionalStyle?: string;
+  /** Optional documented writingDna profile (balanced only). */
+  writingDna?: string;
   signal?: AbortSignal;
   fetcher?: typeof fetch;
 }
@@ -252,7 +281,8 @@ export async function runRewrite(opts: RewriteRequestOptions): Promise<RewriteOu
     }
 
     const call = await callRyneHumanizer({
-      text, mode, key, regionalStyle: opts.regionalStyle,
+      text, mode, key,
+      regionalStyle: opts.regionalStyle, writingDna: opts.writingDna,
       signal: opts.signal, fetcher: opts.fetcher,
     });
     if (!call.ok) {
@@ -352,7 +382,11 @@ export function classifyRyneHttpError(status: number, body: any): { code: string
  * rewrite is an error, never returned as content.
  */
 export async function callRyneHumanizer(opts: {
-  text: string; mode: RewriteMode; key: string; regionalStyle?: string;
+  text: string; mode: RewriteMode; key: string;
+  /** Balanced-only tuning — ignored by Ryne on titan/apex, which are
+   *  sent no `settings` object at all. */
+  regionalStyle?: string; creativityLevel?: number; lengthRatio?: number;
+  writingDna?: string;
   signal?: AbortSignal; fetcher?: typeof fetch; timeoutMs?: number;
 }): Promise<HumanizerCall> {
   const timeoutMs = opts.timeoutMs ?? TIMEOUT_MS;
@@ -374,7 +408,10 @@ export async function callRyneHumanizer(opts: {
         tone: "academic",           // required by Balanced; ignored by Titan
         purpose: "statement of purpose / admissions essay",
         language: "english",        // Titan is English-only per docs
-        settings: humanizerSettings(opts.mode, opts.regionalStyle),
+        // balanced is the only mode that honors settings/writingDna —
+        // titan/apex get nothing (they ignore these fields per docs).
+        ...(humanizerSettings(opts.mode, opts) ? { settings: humanizerSettings(opts.mode, opts) } : {}),
+        ...(opts.writingDna ? { writingDna: opts.writingDna } : {}),
       }),
       signal: ac.signal,
     });

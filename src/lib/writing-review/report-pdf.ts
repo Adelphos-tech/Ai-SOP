@@ -38,6 +38,14 @@ const CARD_STATUS_RANK: Record<DetectorScore["status"], number> = {
  *  as "Ryne AI" — merging by display name keeps the most informative
  *  entry (a genuine 0% score instead of a second "Unavailable" tile).
  *  When both are scored, Reilaa's dedicated document check wins. */
+/** Student-facing status text for a non-scored tile: provider/billing
+ *  errors render as a neutral "Temporarily unavailable" and detectors
+ *  that were simply not run as "Not checked" — billing internals
+ *  (credit, plan, provider names) never leak into the PDF. */
+export function detectorCardStatusLabel(s: DetectorScore): string {
+  return s.status === "ERROR" ? "Temporarily unavailable" : "Not checked";
+}
+
 export function dedupeDetectorCards(scores: DetectorScore[]): DetectorScore[] {
   const byName = new Map<string, DetectorScore>();
   for (const s of scores) {
@@ -283,12 +291,13 @@ export async function generateDetectionReportPdf(
       page.drawText(name, { x: nameX, y: top - 18, size: 10, font: bold, color: NAVY });
       const verdict = detectorVerdict(s);
       const vColor = verdict === "AI" ? RED : verdict === "MIXED" ? AMBER : GREEN;
-      const vLabel = s.status !== "SCORED" ? "Unavailable"
-        : verdict === "AI" ? "AI-written" : verdict === "MIXED" ? "Mixed" : verdict === "HUMAN" ? "Human-like" : "Scored";
+      const vLabel = s.status === "SCORED"
+        ? verdict === "AI" ? "AI-written" : verdict === "MIXED" ? "Mixed" : verdict === "HUMAN" ? "Human-like" : "Scored"
+        : detectorCardStatusLabel(s);
       if (s.status === "SCORED" && typeof s.scorePercent === "number") {
         page.drawText(`${Math.round(s.scorePercent)}%`, { x: x + 10, y: top - 52, size: 24, font: bold, color: NAVY });
       } else {
-        page.drawText("Unavailable", { x: x + 10, y: top - 48, size: 15, font: bold, color: SLATE });
+        page.drawText("—", { x: x + 10, y: top - 48, size: 15, font: bold, color: SLATE });
       }
       const barY = top - 64, barW = cardW - 20;
       roundedFill(x + 10, barY, barW, 5, 2.5, TRACK);

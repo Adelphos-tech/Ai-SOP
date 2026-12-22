@@ -357,8 +357,14 @@ async function callResponses<T>(opts: {
   // One retry on transient failures (timeouts, network blips, 5xx) — they are
   // by far the most common cause of an otherwise-dead analysis run. The outer
   // stage budget still bounds total time; an aborted signal never retries.
+  // A 429 that means "wallet empty" is not transient — retrying it only
+  // burns the stage budget and hands the counselor a dead error later.
+  const quotaExhausted = (e: any): boolean =>
+    /credit_balance_exhausted|insufficient_quota/.test(
+      `${e?.code ?? ""} ${e?.type ?? ""} ${e?.error?.code ?? ""} ${e?.error?.type ?? ""} ${e?.message ?? ""}`.toLowerCase());
   const retryable = (e: any): boolean =>
     !opts.signal?.aborted
+    && !quotaExhausted(e)
     && /timeout|timed out|abort|econn|enotfound|eai_again|fetch failed|socket|connreset|429|^5\d\d/.test(
       `${e?.name ?? ""} ${e?.message ?? ""} ${e?.status ?? e?.code ?? ""}`.toLowerCase());
   let res: any;
@@ -375,6 +381,12 @@ async function callResponses<T>(opts: {
       }, { signal: opts.signal, timeout: opts.timeoutMs ?? CALL_TIMEOUT_MS, maxRetries: 0 });
       break;
     } catch (e: any) {
+      if (quotaExhausted(e)) {
+        const err: any = new Error(
+          "The OpenAI account is out of credits — please notify an admin to top it up, then retry the analysis.");
+        err.code = "QUOTA_EXHAUSTED";
+        throw err;
+      }
       if (attempt === 0 && retryable(e)) {
         await new Promise((r) => setTimeout(r, 1_500));
         continue;

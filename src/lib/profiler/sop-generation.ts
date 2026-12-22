@@ -11,6 +11,7 @@ import {
 import {
   UNIVERSAL_SOP_GUIDELINES, type GuidelineResolution,
 } from "./university-guidelines";
+import { dateTenseRule } from "../ai/date-tense";
 
 export const profilerSopModel = () => process.env.OPENAI_MODEL_PROFILER_SOP || "gpt-6.1-sol";
 
@@ -125,7 +126,8 @@ function buildGuidelinesBlock(r: GuidelineResolution | null | undefined, degreeL
   return `SOP STRUCTURE — Universal SOP Format (no official university guidelines found):\n${u.structure.map((s, i) => `${i + 1}. ${s}`).join("\n")}\nCover these sections in order while respecting the counselor's word limit.`;
 }
 
-function buildSystemPrompt(cal: EnglishCalibration | null | undefined, resolution: GuidelineResolution | null | undefined, degreeLevel: string | null, hasUnavailable = false): string {
+/** Exported for tests — verifies the live-date/tense lock actually lands in the prompt. */
+export function buildSystemPrompt(cal: EnglishCalibration | null | undefined, resolution: GuidelineResolution | null | undefined, degreeLevel: string | null, hasUnavailable = false): string {
   const tier = cal?.tier ?? "BAND_6_5";
   const t = IELTS_TIERS[tier];
   const levelDesc = cal?.manualOverride && cal.manualOverride !== "Auto"
@@ -147,6 +149,8 @@ FACT DISCIPLINE — zero invention:
 - Official document facts (dates, institutions, grades, scores, employers) come ONLY from the verified profile — never invent, round or merge them.
 - Student questionnaire answers supply motivation, personal decisions, career goals and gap explanations — use their substance, elevate the phrasing to the calibrated register.
 - If a fact is missing, write around it rather than fabricating it.${hasUnavailable ? "\n- unavailableDetails lists things the student confirmed they cannot provide right now — write smoothly around them; never invent, estimate or imply those facts." : ""}
+
+${dateTenseRule()}
 
 ${buildGuidelinesBlock(resolution, degreeLevel)}
 

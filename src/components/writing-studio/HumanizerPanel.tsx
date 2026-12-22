@@ -258,6 +258,7 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
       const r = data.result as DocumentHumanizeResult;
       setResult(r); setEdited(null); setApplied(false); setView("humanized");
       const warnings = [
+        r.proofreadSkipped ? (r.proofreadWarning ?? "Post-humanize polish was skipped due to an AI service error — review the draft carefully before using it.") : "",
         r.wordCountNotice ?? "",
         r.structureWarnings ? `Ryne changed the paragraph structure in ${r.structureWarnings} section(s) — those are shown as whole blocks.` : "",
         r.corruptionWarnings?.length

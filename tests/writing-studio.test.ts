@@ -1017,12 +1017,14 @@ async function main() {
     assert.ok(text.includes("Statement of Purpose")); // Title-Case in card
   });
 
-  await check("PDF: error detector shows Unavailable, never 0%", async () => {
+  await check("PDF: error detector shows Temporarily unavailable, never 0%", async () => {
     const text = await pdfText((await generateDetectionReportPdf({
       ...pdfBase, scores: [pdfBase.scores[2]],
     })).buffer);
-    assert.ok(text.includes("Unavailable"));
+    assert.ok(text.includes("Temporarily unavailable"));
     assert.ok(!text.includes("0%"));
+    // Billing internals never leak into the student-facing report.
+    assert.ok(!/credit|billing|upgrade required/i.test(text));
   });
 
   await check("PDF: outdated run renders Checked-vN note; multi-page body", async () => {
