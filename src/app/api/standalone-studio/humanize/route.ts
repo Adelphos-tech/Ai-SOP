@@ -39,6 +39,9 @@ export async function POST(request: NextRequest) {
       operationId,
       actorId: consultant.id,
       ids: { documentId: "standalone" },
+      // Optional target-country hint (no selector on the standalone
+      // page yet — reaches the proofreader's locale check when sent).
+      country: typeof body.country === "string" ? body.country : undefined,
       signal: request.signal,
     });
     switch (out.kind) {

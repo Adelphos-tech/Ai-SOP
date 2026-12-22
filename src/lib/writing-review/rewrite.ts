@@ -98,7 +98,11 @@ export function regionalStyleForCountry(country?: string | null): string {
  *  register for an academic SOP. "!" runs outside quoted spans become
  *  "."; quoted speech is left untouched. */
 export function neutralizeExclamations(text: string): string {
-  return text.replace(/“[^”\n]*”|"[^"\n]*"|!+/g, m => (m[0] === "!" ? "." : m));
+  // "!"/"!!" outside quoted spans collapse to "." — except right after
+  // existing terminal punctuation (".!", "?!"), where they drop so the
+  // sentence never ends in "..".
+  return text.replace(/“[^”\n]*”|"[^"\n]*"|!+/g, (m, offset: number) =>
+    m[0] !== "!" ? m : /[.?!…]/.test(text[offset - 1] ?? "") ? "" : ".");
 }
 
 export interface RewriteRequestOptions {

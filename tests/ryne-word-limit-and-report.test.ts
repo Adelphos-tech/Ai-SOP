@@ -184,6 +184,10 @@ async function main() {
     );
     assert.equal(neutralizeExclamations('He wrote “Brilliant!” in the margin.'), 'He wrote “Brilliant!” in the margin.');
     assert.equal(neutralizeExclamations("No marks."), "No marks.");
+    // Never doubles punctuation — "!" after terminal ., ?, … drops
+    // instead of leaving "..". Quoted "!" is untouched.
+    assert.equal(neutralizeExclamations("Done.! Next?! Really…!"), "Done. Next? Really…");
+    assert.ok(!neutralizeExclamations("A! B.! C?!! D!").includes(".."));
   });
   await check("document humanize sanitizes ! in body paragraphs", async () => {
     (globalThis as any).__MOCK_DB = {};
