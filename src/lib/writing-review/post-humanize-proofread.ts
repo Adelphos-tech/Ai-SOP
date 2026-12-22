@@ -30,8 +30,10 @@ export type ProofreadStatus = "APPLIED" | "NO_CHANGES" | "DISABLED" | "NOT_CONFI
 export interface ProofreadBlock { text: string; editable: boolean }
 
 /** Context the proofreader needs beyond the two texts: the live date
- *  for the tense lock and the target locale for spelling. */
-export interface ProofreadContext { currentDate?: string; locale?: string }
+ *  for the tense lock, the target locale for spelling, and how hard to
+ *  trim expansion toward the original word count (null = skip
+ *  aggressive trimming entirely). */
+export interface ProofreadContext { currentDate?: string; locale?: string; expansionTrimShare?: number | null }
 
 /** Model transport — injectable so tests never touch the network. */
 export type ProofreadPatchSource = (input: {
@@ -100,6 +102,9 @@ export function applyProofreadPatches(blocks: ProofreadBlock[], patches: unknown
 
 export function proofreadSystemPrompt(ctx: ProofreadContext = {}): string {
   const currentDate = ctx.currentDate ?? currentDateString();
+  // Undefined = the standard 12% ceiling; explicit null = the counselor
+  // chose Flexible and asked us not to fight the expansion.
+  const trimShare = ctx.expansionTrimShare === undefined ? 0.12 : ctx.expansionTrimShare;
   return `You are a surgical proofreader for a student's Statement of Purpose that was just rewritten by a humanizer tool.
 You receive ORIGINAL (the student's approved text — the source of truth for facts), HUMANIZED (the rewrite that will be kept) and CURRENT_DATE (${currentDate}).
 
@@ -111,7 +116,9 @@ Return ONLY minimal exact find-and-replace patches that repair HUMANIZED. Fix ON
 (e) ${dateTenseRule(currentDate).split("\n").slice(1).join("\n- ")}
 (f) casual humanizer artifacts that do not belong in a graduate SOP — e.g. "Obviously", "Of course I appreciate from the above", "i.e.", "e.g.", "etc.", "web site" -> "website", and stray exclamation marks "!" -> "." — category: cleanup.
 (g) regional spelling drift${ctx.locale ? ` — enforce ${ctx.locale} spelling` : ""} (e.g. colour->color for US targets, honor->honour for UK/AU).
-(h) filler phrases the rewrite added when HUMANIZED is longer than ORIGINAL — trim the padding clause only, never rewrite the sentence into generic prose — category: cleanup.
+(h) ${trimShare == null
+    ? "obvious padding the rewrite added when HUMANIZED is much longer than ORIGINAL — trim only empty filler, keep any expanded content"
+    : `filler phrases the rewrite added when HUMANIZED is longer than ORIGINAL by more than ~${Math.round(trimShare * 100)}% — trim the padding clause only, never rewrite the sentence into generic prose`} — category: cleanup.
 
 STRICTLY FORBIDDEN: rewriting clean sentences, stylistic polishing, synonym swaps, reordering, changing paragraph flow, expanding prose, touching headings, and AI-cliché words — never introduce "delve", "testament", "tapestry", "pivotal", "foster", or exclamation marks. At least 92% of HUMANIZED must stay byte-for-byte identical. If nothing needs fixing, return {"patches": []}.
 

@@ -60,6 +60,7 @@ export interface RyneSettingsOptions {
   creativityLevel?: number;
   regionalStyle?: string;
   lengthRatio?: number;
+  maxLengthVariation?: number;
   writingDna?: string;
 }
 
@@ -77,7 +78,7 @@ export function humanizerSettings(mode: RewriteMode, opts: RyneSettingsOptions =
     academicLevel: "Graduate",
     formalityLevel: 75,
     lengthRatio: opts.lengthRatio ?? 0.98,
-    maxLengthVariation: 5,
+    maxLengthVariation: opts.maxLengthVariation ?? 5,
     regionalStyle: opts.regionalStyle?.trim() || "General",
   };
 }
@@ -390,6 +391,7 @@ export async function callRyneHumanizer(opts: {
   /** Balanced-only tuning — ignored by Ryne on titan/apex, which are
    *  sent no `settings` object at all. */
   regionalStyle?: string; creativityLevel?: number; lengthRatio?: number;
+  maxLengthVariation?: number;
   writingDna?: string;
   signal?: AbortSignal; fetcher?: typeof fetch; timeoutMs?: number;
 }): Promise<HumanizerCall> {
@@ -415,7 +417,7 @@ export async function callRyneHumanizer(opts: {
         // balanced is the only mode that honors settings/writingDna —
         // titan/apex get nothing (they ignore these fields per docs).
         ...(humanizerSettings(opts.mode, opts) ? { settings: humanizerSettings(opts.mode, opts) } : {}),
-        ...(opts.writingDna ? { writingDna: opts.writingDna } : {}),
+        ...(opts.writingDna && normalizeRyneModel(opts.mode) === "balanced" ? { writingDna: opts.writingDna } : {}),
       }),
       signal: ac.signal,
     });

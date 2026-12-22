@@ -20,6 +20,7 @@ import {
   DETECTOR_NAMES, fmtUsd, Notice, persistReportRun, prefersReducedMotion,
   readReportRuns, ScoreBadge, TabBar, Toggle, type StudioVersion,
 } from "./shared";
+import { FineTuneBar, ParagraphPolisher, defaultFineTune, type FineTuneState } from "./fine-tune";
 
 import type { RyneModelSpec } from "@/lib/writing-review/ryne-models";
 
@@ -80,9 +81,12 @@ export interface HumanizerPanelProps {
    *  this page is displaying (saved elsewhere since load) — the page
    *  reloads so badge, text and hash realign. */
   onVersionDrift?: () => Promise<void> | void;
+  /** Application target country — labels the Region "Auto" option and
+   *  defaults the proofreader locale server-side. */
+  applicationCountry?: string | null;
 }
 
-export default function HumanizerPanel({ version, configured, pricing, apiUrl, documentId, detection, onSave, onDirtyChange, restorable, onRestore, onVersionDrift }: HumanizerPanelProps) {
+export default function HumanizerPanel({ version, configured, pricing, apiUrl, documentId, detection, onSave, onDirtyChange, restorable, onRestore, onVersionDrift, applicationCountry }: HumanizerPanelProps) {
   const [models, setModels] = useState<RyneModelSpec[]>(FALLBACK_MODELS);
   const [mode, setMode] = useState<Mode>(() => defaultHumanizerMode(countWords(version.content), "apex"));
   const [modeChosen, setModeChosen] = useState(false);
@@ -91,6 +95,8 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
   const [result, setResult] = useState<DocumentHumanizeResult | null>(null);
   const [edited, setEdited] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
+  const [fineTuning, setFineTuning] = useState(false);
+  const [ft, setFt] = useState<FineTuneState>(defaultFineTune());
   const [applied, setApplied] = useState(false);
   const [saving, setSaving] = useState(false);
   const [highlight, setHighlight] = useState(true);
@@ -250,7 +256,7 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
     try {
       const res = await fetch(apiUrl, {
         method: "POST", headers: { "Content-Type": "application/json" }, signal: ac.signal,
-        body: JSON.stringify({ action: "humanize-document", mode, confirmPaid: true, operationId, baseVersionId: version.id }),
+        body: JSON.stringify({ action: "humanize-document", mode, confirmPaid: true, operationId, baseVersionId: version.id, fineTune: ft }),
       });
       pendingOpRef.current = null; // a response arrived — the next click is a new operation
       const data = await res.json().catch(() => ({}));
@@ -352,6 +358,13 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
             ? `${modelLabel(mode)} is recommended for full-length SOPs (over ${TITAN_DEFAULT_MIN_WORDS} words).`
             : activeModel?.description ?? "Keeps your structure and phrasing while making it read more naturally."}
         </p>
+        {!result && (
+          <div className="w-full">
+            <FineTuneBar value={ft} onChange={setFt} mode={mode}
+              autoCountry={applicationCountry ?? undefined}
+              writingDnaAvailable={!!version.content.trim()} />
+          </div>
+        )}
         <div className="ml-auto flex items-center gap-3 text-xs text-dvivid-text-secondary">
           <span>Words: <b className="text-dvivid-text-primary">{stats.ow.toLocaleString()}</b></span>
           <span>Sentences: <b className="text-dvivid-text-primary">{stats.os}</b></span>
@@ -446,7 +459,11 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
                 {/* The named-detector check stays available next to the
                     free Ryne score — same detector on both panes. */}
                 {!validDraftCheck && checkButton("humanized", output)}
-                <button type="button" onClick={() => { if (!editing && edited === null) setEdited(result.content); setEditing(!editing); }}
+                <button type="button" onClick={() => { setFineTuning(!fineTuning); if (!fineTuning) setEditing(false); }}
+                  className={`px-2.5 py-1 text-xs font-medium border rounded-button ${fineTuning ? "border-dvivid-primary/50 bg-dvivid-primary-light text-dvivid-primary" : "border-dvivid-border bg-white hover:border-dvivid-primary hover:text-dvivid-primary"}`}>
+                  {fineTuning ? "Done Fine-tuning" : "✦ Fine-tune"}
+                </button>
+                <button type="button" onClick={() => { if (!editing) { if (edited === null) setEdited(result.content); setFineTuning(false); } setEditing(!editing); }}
                   className="px-2.5 py-1 text-xs font-medium border border-dvivid-border rounded-button bg-white hover:border-dvivid-primary hover:text-dvivid-primary">
                   {editing ? "Done" : "Edit"}
                 </button>
@@ -482,6 +499,9 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
             ) : editing ? (
               <textarea value={output} onChange={e => setEdited(e.target.value)} aria-label="Edit humanized text"
                 className="w-full min-h-[50vh] text-[15px] leading-relaxed border border-dvivid-border rounded-input p-3 focus:outline-none focus-visible:shadow-focus resize-y" />
+            ) : fineTuning ? (
+              <ParagraphPolisher text={output} originalText={version.content}
+                onChange={setEdited} country={ft.country || applicationCountry || undefined} />
             ) : renderColumn("right")}
           </div>
           <div className="px-4 py-2 border-t border-dvivid-border-light text-xs text-dvivid-text-muted flex flex-wrap justify-between gap-2">

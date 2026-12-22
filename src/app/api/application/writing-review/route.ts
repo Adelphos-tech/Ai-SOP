@@ -30,6 +30,7 @@ import { runRewrite, regionalStyleForCountry } from "@/lib/writing-review/rewrit
 import { runDocumentHumanize } from "@/lib/writing-review/document-humanizer";
 import { checkRewrite, isFixableFinding } from "@/lib/writing-review/fix-batch";
 import { normalizeRyneModel } from "@/lib/writing-review/ryne-models";
+import { normalizeFineTune } from "@/lib/writing-review/fine-tune";
 import { PUBLIC_INTERNAL_ERROR_MESSAGE } from "@/lib/errors/public-error";
 
 async function loadReviewContext(request: NextRequest) {
@@ -164,6 +165,9 @@ export async function POST(request: NextRequest) {
         },
         regionalStyle,
         country: application?.country ?? undefined,
+        // Counselor presets — clamped to allow-lists; the application's
+        // country is the default region when the UI doesn't override.
+        fineTune: normalizeFineTune(body.fineTune, { country: application?.country }),
         signal: request.signal,
       });
       switch (out.kind) {

@@ -12,6 +12,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { PageContainer, PrimaryButton, SecondaryButton } from "@/components/ui";
 import { Notice, TabBar, Gauge, fmtUsd, DETECTOR_NAMES } from "@/components/writing-studio/shared";
+import { FineTuneBar, ParagraphPolisher, defaultFineTune, type FineTuneState } from "@/components/writing-studio/fine-tune";
 import { listDetectorDescriptors, getDetectorLogoPath, detectorErrorLabel } from "@/lib/writing-review/detectors";
 import { aggregateFindings, detectorVerdict, type ReportRun } from "@/lib/writing-review/report";
 import type { CorruptionWarning, DocumentHumanizeResult } from "@/lib/writing-review/document-humanizer";
@@ -83,6 +84,8 @@ export function StandaloneStudio() {
   // detection
   const [checkTarget, setCheckTarget] = useState<"original" | "humanized">("original");
   const [editableText, setEditableText] = useState("");
+  const [ft, setFt] = useState<FineTuneState>(defaultFineTune());
+  const [paraMode, setParaMode] = useState<"edit" | "finetune">("edit");
   const [selected, setSelected] = useState<string[]>([]);
   const [checking, setChecking] = useState(false);
   const [report, setReport] = useState<any | null>(null);
@@ -148,7 +151,10 @@ export function StandaloneStudio() {
     try {
       const res = await fetch("/api/standalone-studio/humanize", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ content: input, mode, confirmPaid: true, operationId: crypto.randomUUID() }),
+        body: JSON.stringify({
+          content: input, mode, confirmPaid: true, operationId: crypto.randomUUID(),
+          country: ft.country || undefined, fineTune: ft,
+        }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Humanization failed");
@@ -278,6 +284,9 @@ export function StandaloneStudio() {
               <p className="text-xs text-dvivid-text-muted">{(models.find(m => m.recommended)?.label ?? "Titan")} is recommended for full-length SOPs.</p>
             )}
 
+            <FineTuneBar value={ft} onChange={setFt} mode={mode}
+              writingDnaAvailable={!!input.trim()} />
+
             {humanized != null && (
               <div className="grid md:grid-cols-2 gap-4">
                 <div className="border border-dvivid-border rounded-card bg-white p-4">
@@ -310,11 +319,29 @@ export function StandaloneStudio() {
                         `${humanizeResult!.corruptionWarnings.length} issue(s) to check: ${humanizeResult!.corruptionWarnings.map((w: CorruptionWarning) => `section ${w.sectionIndex + 1} — ${w.reason}`).join("; ")}. Edit below before using.`}
                     </Notice>
                   )}
-                  <textarea
-                    value={editableText}
-                    onChange={e => setEditableText(e.target.value)}
-                    className="w-full min-h-[380px] text-sm leading-relaxed text-dvivid-text-primary whitespace-pre-wrap border-0 focus:outline-none resize-y"
-                  />
+                  <div className="mb-2 flex items-center gap-1.5">
+                    <button type="button" onClick={() => setParaMode("edit")}
+                      className={`px-2.5 py-1 text-xs font-medium rounded-button border ${paraMode === "edit" ? "border-dvivid-primary/50 bg-dvivid-primary-light text-dvivid-primary" : "border-dvivid-border-light text-dvivid-text-secondary hover:text-dvivid-primary"}`}>
+                      Edit full text
+                    </button>
+                    <button type="button" onClick={() => setParaMode("finetune")}
+                      className={`px-2.5 py-1 text-xs font-medium rounded-button border ${paraMode === "finetune" ? "border-dvivid-primary/50 bg-dvivid-primary-light text-dvivid-primary" : "border-dvivid-border-light text-dvivid-text-secondary hover:text-dvivid-primary"}`}>
+                      ✦ Fine-tune paragraphs
+                    </button>
+                    <span className="ml-auto text-xs text-dvivid-text-muted">{countWords(editableText).toLocaleString()} words</span>
+                  </div>
+                  {paraMode === "edit" ? (
+                    <textarea
+                      value={editableText}
+                      onChange={e => setEditableText(e.target.value)}
+                      className="w-full min-h-[380px] text-sm leading-relaxed text-dvivid-text-primary whitespace-pre-wrap border-0 focus:outline-none resize-y"
+                    />
+                  ) : (
+                    <div className="max-h-[420px] overflow-y-auto">
+                      <ParagraphPolisher text={editableText} originalText={input}
+                        onChange={setEditableText} country={ft.country || undefined} />
+                    </div>
+                  )}
                 </div>
               </div>
             )}

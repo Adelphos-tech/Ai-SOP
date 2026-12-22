@@ -15,6 +15,7 @@ import {
 } from "@/lib/auth/consultant-session";
 import { runDocumentHumanize } from "@/lib/writing-review/document-humanizer";
 import { normalizeRyneModel } from "@/lib/writing-review/ryne-models";
+import { normalizeFineTune } from "@/lib/writing-review/fine-tune";
 import { STANDALONE_VERSION_ID, UUID_RE, standaloneTextError } from "@/lib/writing-review/standalone";
 import { PUBLIC_INTERNAL_ERROR_MESSAGE } from "@/lib/errors/public-error";
 
@@ -42,6 +43,10 @@ export async function POST(request: NextRequest) {
       // Optional target-country hint (no selector on the standalone
       // page yet — reaches the proofreader's locale check when sent).
       country: typeof body.country === "string" ? body.country : undefined,
+      // Counselor presets — clamped to allow-lists server-side.
+      fineTune: normalizeFineTune(body.fineTune, {
+        country: typeof body.country === "string" ? body.country : undefined,
+      }),
       signal: request.signal,
     });
     switch (out.kind) {

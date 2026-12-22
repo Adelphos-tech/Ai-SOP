@@ -12,7 +12,7 @@
 import { createHash } from "crypto";
 import { paidCallsEnabled } from "./detection";
 import {
-  callRyneHumanizer, FATAL_HUMANIZER_CODES, neutralizeExclamations, type RewriteMode,
+  callRyneHumanizer, FATAL_HUMANIZER_CODES, neutralizeExclamations, regionalStyleForCountry, type RewriteMode,
 } from "./rewrite";
 import {
   canonicalUnitsKey, getOperation, markUnknown, priceSpec, refundSpend, reserveSpend, settleSpend,
@@ -24,6 +24,10 @@ import {
 } from "./document-structure";
 import { proofreadBlocks, type ProofreadPatch, type ProofreadPatchSource, type ProofreadStatus } from "./post-humanize-proofread";
 import { currentDateString } from "../ai/date-tense";
+import {
+  LENGTH_LOCK_RYNE, LENGTH_LOCK_TRIM_SHARE, STRENGTH_CREATIVITY, writingDnaSnippet,
+  type HumanizerFineTune,
+} from "./fine-tune";
 import { severeCorruption } from "./fix-batch";
 import { normalizeRyneModel, ryneModelPricePer1k } from "./ryne-models";
 import { collapseHorizontalWhitespace, stripInlineLatexMath } from "../ai/plain-text";
@@ -125,6 +129,10 @@ export interface DocumentHumanizeOptions {
   /** Raw target country (e.g. "Canada") — reaches the proofreader for
    *  regional spelling even when Ryne's enum can only carry "General". */
   country?: string;
+  /** Counselor fine-tune presets — already allow-list clamped by
+   *  `normalizeFineTune` upstream; mapped here to Ryne settings
+   *  (balanced only) and proofreader behavior (all modes). */
+  fineTune?: HumanizerFineTune;
   signal?: AbortSignal;
   fetcher?: typeof fetch;
   limits?: SectionLimits;
@@ -226,6 +234,21 @@ export async function runDocumentHumanize(opts: DocumentHumanizeOptions): Promis
     const onOuterAbort = () => internalAc.abort();
     opts.signal?.addEventListener("abort", onOuterAbort);
     const callSignal = internalAc.signal;
+
+    // Fine-tune presets → concrete knobs. `settings` only reach the
+    // wire on balanced (titan/apex ignore them); country/lengthLock
+    // also steer the proofreader on every mode.
+    const ft = opts.fineTune;
+    const lock = LENGTH_LOCK_RYNE[ft?.lengthLock ?? "standard"];
+    const ryneTune = {
+      regionalStyle: ft?.country ? regionalStyleForCountry(ft.country) : opts.regionalStyle,
+      creativityLevel: STRENGTH_CREATIVITY[ft?.strength ?? "standard"],
+      lengthRatio: lock.lengthRatio,
+      maxLengthVariation: lock.maxLengthVariation,
+      // Writing DNA = the student's own SOP text — balanced only, and
+      // silently omitted when no authentic sample exists.
+      writingDna: ft?.useWritingDna ? writingDnaSnippet(opts.content) : undefined,
+    };
     // One extra paid attempt for a corrupted section, booked as its own
     // ledger operation so budget caps and spend records include it. If it
     // cannot be booked or fails, the first rewrite stays and is flagged.
@@ -239,7 +262,7 @@ export async function runDocumentHumanize(opts: DocumentHumanizeOptions): Promis
       if (reservation?.kind !== "RESERVED") return null;
       const ev = reservation.events[0];
       const call = await callRyneHumanizer({
-        text: s.text, mode, key, regionalStyle: opts.regionalStyle,
+        text: s.text, mode, key, ...ryneTune,
         signal: callSignal, fetcher: opts.fetcher, timeoutMs: SECTION_TIMEOUT_MS,
       });
       if (!call.ok) { await markUnknown(ev.id, `RETRY_${call.code}`).catch(() => {}); return null; }
@@ -251,7 +274,7 @@ export async function runDocumentHumanize(opts: DocumentHumanizeOptions): Promis
       while (!failure && cursor < body.length) {
         const s = body[cursor++];
         let call = await callRyneHumanizer({
-          text: s.text, mode, key, regionalStyle: opts.regionalStyle,
+          text: s.text, mode, key, ...ryneTune,
           signal: callSignal, fetcher: opts.fetcher, timeoutMs: SECTION_TIMEOUT_MS,
         });
         if (!call.ok) {
@@ -328,7 +351,11 @@ export async function runDocumentHumanize(opts: DocumentHumanizeOptions): Promis
     const slots = sections.flatMap(s => s.rewritten.map((text, p) => ({ s, p, text, editable: s.kind === "BODY" })));
     const proof = await proofreadBlocks({
       originalText: opts.content, blocks: slots,
-      context: { currentDate: currentDateString(), locale: opts.country ?? opts.regionalStyle },
+      context: {
+        currentDate: currentDateString(),
+        locale: ft?.country ?? opts.country ?? opts.regionalStyle,
+        expansionTrimShare: LENGTH_LOCK_TRIM_SHARE[ft?.lengthLock ?? "standard"],
+      },
       signal: opts.signal, source: opts.proofreader,
     });
     proof.blocks.forEach((b, i) => { if (b.text !== slots[i].text) slots[i].s.rewritten[slots[i].p] = b.text; });

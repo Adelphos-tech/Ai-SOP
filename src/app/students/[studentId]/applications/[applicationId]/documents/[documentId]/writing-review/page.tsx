@@ -20,7 +20,7 @@ import { Notice, TabBar, type StudioVersion } from "@/components/writing-studio/
 import type { ReportRun } from "@/lib/writing-review/report";
 
 interface DocumentInfo { id: string; documentTitle: string }
-interface Application { universityName: string; programName: string; degree: string }
+interface Application { universityName: string; programName: string; degree: string; country?: string }
 type Studio = "humanizer" | "report";
 
 export default function WritingStudioPage() {
@@ -216,6 +216,7 @@ export default function WritingStudioPage() {
               restorable={restorable}
               onRestore={onRestore}
               onVersionDrift={load}
+              applicationCountry={application?.country ?? null}
             />
           </div>
           <div hidden={studio !== "report"}>
