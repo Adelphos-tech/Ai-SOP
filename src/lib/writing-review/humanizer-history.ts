@@ -5,7 +5,7 @@
 // Every paid Ryne rewrite is captured as a versioned row
 // (v1, v2, v3 … per applicant_key) so a paid pass is never lost.
 // ============================================================
-import { randomUUID } from "crypto";
+import { createHash, randomUUID } from "crypto";
 import { getDbPool } from "../application/db";
 import type { Consultant } from "../auth/consultant-session";
 
@@ -198,16 +198,28 @@ export function canAccessRun(consultant: Consultant, row: { created_by_user_id: 
 
 // ---------- CRUD ----------
 
+/** MySQL caps GET_LOCK names at 64 chars — applicant_key can be 255,
+ *  so the lock name is a fixed-length hash of it. */
+export function applicantLockName(applicantKey: string): string {
+  return `hr:${createHash("sha256").update(applicantKey, "utf8").digest("hex").slice(0, 61)}`;
+}
+
 /** Creates the next version for applicant_key. A named GET_LOCK
  *  serializes the MAX+1 computation so two concurrent saves can
- *  never both land on the same version_number. */
+ *  never both land on the same version_number. All statements run on
+ *  ONE pinned connection — a named lock only holds on the connection
+ *  that acquired it. */
 export async function createRun(consultantId: string, input: CreateRunInput): Promise<HumanizerRun> {
   await ensureTable();
   const pool = getDbPool();
   const conn = await pool.getConnection();
   const id = randomUUID();
+  const lockName = applicantLockName(input.applicantKey);
   try {
-    await conn.execute("SELECT GET_LOCK(?, 10) AS got", [`hr_ver:${input.applicantKey}`]);
+    const [lockRows] = await conn.execute("SELECT GET_LOCK(?, 10) AS got", [lockName]);
+    if (Number((lockRows as any[])[0]?.got) !== 1) {
+      throw new Error("Could not acquire the applicant history lock — retry.");
+    }
     const [maxRows] = await conn.execute(
       "SELECT COALESCE(MAX(version_number), 0) + 1 AS next_version FROM humanizer_runs WHERE applicant_key = ?",
       [input.applicantKey],
@@ -234,7 +246,7 @@ export async function createRun(consultantId: string, input: CreateRunInput): Pr
       ],
     );
   } finally {
-    try { await conn.execute("SELECT RELEASE_LOCK(?) AS rel", [`hr_ver:${input.applicantKey}`]); } catch { /* lock release best-effort — it dies with the connection anyway */ }
+    try { await conn.execute("SELECT RELEASE_LOCK(?) AS rel", [lockName]); } catch { /* lock release best-effort — it dies with the connection anyway */ }
     conn.release();
   }
   const run = await getRun(id);

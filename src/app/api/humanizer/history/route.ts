@@ -84,6 +84,11 @@ export async function POST(request: NextRequest) {
       if (!profile) {
         return jsonNoStore({ error: "Profiler profile not found or not accessible.", code: "LINK_DENIED" }, { status: 403 });
       }
+      // Profiler profiles are counselor-owned — linking someone else's
+      // case to your run is denied (admins exempt).
+      if (profile.createdByConsultantId !== consultant.id && consultant.role !== "ADMIN") {
+        return jsonNoStore({ error: "Profiler profile not found or not accessible.", code: "LINK_DENIED" }, { status: 403 });
+      }
     }
 
     const linkedStudentId = studentId ?? app?.studentId ?? null;

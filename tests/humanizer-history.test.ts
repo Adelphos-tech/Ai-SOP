@@ -17,7 +17,7 @@ import { NextRequest } from "next/server";
 
 import { GET as listRoute, POST as createRoute } from "../src/app/api/humanizer/history/route";
 import { GET as getRoute, PATCH as patchRoute, DELETE as deleteRoute } from "../src/app/api/humanizer/history/[id]/route";
-import { normalizeApplicantKey, canAccessRun } from "../src/lib/writing-review/humanizer-history";
+import { normalizeApplicantKey, canAccessRun, applicantLockName } from "../src/lib/writing-review/humanizer-history";
 
 let pass = 0, fail = 0;
 async function check(name: string, fn: () => void | Promise<void>) {
@@ -37,6 +37,7 @@ const ADMIN = mkConsultant("adm-1", "ADMIN");
 const STUDENT_ID = "11111111-2222-4333-8444-555555555555";
 const APP_ID = "aaaaaaaa-1111-4222-8333-444444444444";
 const PROFILE_ID = "pppppppp-1111-4222-8333-444444444444";
+const PROFILE_ID_C2 = "pppppppp-9999-4222-8333-444444444444"; // owned by C2
 
 const TOKENS: Record<string, string> = { [C1.id]: "a".repeat(64), [C2.id]: "b".repeat(64), [ADMIN.id]: "c".repeat(64) };
 
@@ -68,8 +69,14 @@ function seedDb() {
     },
     profilerProfiles: {
       [PROFILE_ID]: {
-        id: PROFILE_ID, created_by_consultant_id: C2.id, candidate_name: "Priya Nair",
+        id: PROFILE_ID, created_by_consultant_id: C1.id, candidate_name: "Priya Nair",
         target_university: "UBC", target_program: "MS DS", status: "DRAFT",
+        profile_json: "{}", brief_json: "{}", english_calibration_json: "{}",
+        questions_json: "[]", created_at: new Date(), updated_at: new Date(),
+      },
+      [PROFILE_ID_C2]: {
+        id: PROFILE_ID_C2, created_by_consultant_id: C2.id, candidate_name: "C2 Applicant",
+        target_university: "MIT", target_program: "MS CS", status: "DRAFT",
         profile_json: "{}", brief_json: "{}", english_calibration_json: "{}",
         questions_json: "[]", created_at: new Date(), updated_at: new Date(),
       },
@@ -194,6 +201,10 @@ async function main() {
     assert.equal((await create(C1, { studentId: ghost })).status, 403);
     assert.equal((await create(C1, { applicationId: ghost })).status, 403);
     assert.equal((await create(C1, { profilerProfileId: ghost })).status, 403);
+    // Profiler profiles are counselor-owned — C1 cannot link C2's case.
+    assert.equal((await create(C1, { studentId: null, profilerProfileId: PROFILE_ID_C2 })).status, 403);
+    // Admin can link any existing profile.
+    assert.equal((await create(ADMIN, { studentId: null, profilerProfileId: PROFILE_ID_C2 })).status, 200);
   });
 
   /* ---------- C. reopen round-trip + idempotent PATCH ---------- */
@@ -243,6 +254,17 @@ async function main() {
     assert.equal(normalizeApplicantKey({ applicationId: "a1" }), "app:a1");
     assert.equal(normalizeApplicantKey({ applicantName: "  Jane   DOE " }), "name:jane doe");
     assert.equal(normalizeApplicantKey({}), "name:untitled");
+  });
+
+  await check("applicantLockName stays under MySQL's 64-char GET_LOCK cap for any key", () => {
+    for (const key of ["name:x", "student:" + "f".repeat(36), `name:${"a very long applicant name ".repeat(20)}`]) {
+      const n = applicantLockName(key);
+      assert.ok(n.length <= 64, `${n.length} chars for ${key.slice(0, 30)}`);
+      assert.ok(/^hr:[0-9a-f]{61}$/.test(n), n);
+    }
+    // Distinct keys → distinct locks; same key → same lock.
+    assert.notEqual(applicantLockName("name:a"), applicantLockName("name:b"));
+    assert.equal(applicantLockName("name:same"), applicantLockName("name:same"));
   });
 
   await check("canAccessRun: admin all, creator own, linked shared, unlinked private", () => {
