@@ -210,13 +210,13 @@ async function main() {
     const out = await runDocumentHumanize({
       content: SOP, versionId: "standalone", mode: "titan", confirmPaid: true,
       operationId: opId, actorId: "cons-1", ids: { documentId: "standalone" }, fetcher: echo(),
-      proofreader: async () => [], // proofreader transport stub — no OpenAI
     });
     assert.equal(out.kind, "OK");
     if (out.kind === "OK") {
       assert.equal(out.result.versionId, "standalone");
       assert.ok(out.result.content.includes("Rewritten:"));
-      assert.equal(out.result.proofreadStatus, "NO_CHANGES");
+      // OpenAI never rewrites — no proofread fields on the result.
+      assert.ok(!("proofreadStatus" in out.result));
     }
     const evs = await getOperationEvents(opId);
     assert.ok(evs.some(e => e.documentId === "standalone"));

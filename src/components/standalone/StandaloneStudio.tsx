@@ -2,24 +2,27 @@
 
 // ============================================================
 // Standalone "Humanizer & AI Check" studio (/humanizer).
-// Paste or upload an externally-written SOP, humanize it through
-// the shared runDocumentHumanize pipeline (section guard +
-// proofreader + spend ledger), then run the shared runDetection
-// pipeline against original or humanized text — all without a
-// student/application/document row.
+// 2-column workspace: LEFT — the always-visible interactive
+// document (Humanized | Original | Side-by-Side, paragraph cards
+// with Ryne re-humanize / manual edit / lock / revert). RIGHT —
+// sticky action rail: compact AI detection, the read-only OpenAI
+// QA advisor, and the export finish line. OpenAI NEVER rewrites
+// text — only Ryne (or the counselor's own hands) does.
 // ============================================================
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { PageContainer, PrimaryButton, SecondaryButton } from "@/components/ui";
-import { Notice, TabBar, Gauge, fmtUsd, DETECTOR_NAMES } from "@/components/writing-studio/shared";
-import { FineTuneBar, ParagraphPolisher, defaultFineTune, type FineTuneState } from "@/components/writing-studio/fine-tune";
-import { listDetectorDescriptors, getDetectorLogoPath, detectorErrorLabel } from "@/lib/writing-review/detectors";
-import { aggregateFindings, detectorVerdict, type ReportRun } from "@/lib/writing-review/report";
+import { Notice, TabBar, fmtUsd, DETECTOR_NAMES } from "@/components/writing-studio/shared";
+import { FineTuneBar, defaultFineTune, type FineTuneState } from "@/components/writing-studio/fine-tune";
+import { ParagraphTools, type ParaFlaggedSentence, type ParaFinding } from "@/components/writing-studio/paragraph-tools";
+import { QaAdvisorCard, type QaAudit } from "@/components/writing-studio/qa-advisor-card";
+import { listDetectorDescriptors, detectorErrorLabel, detectorTileVisible } from "@/lib/writing-review/detectors";
+import { aggregateFindings, detectorVerdict } from "@/lib/writing-review/report";
 import type { CorruptionWarning, DocumentHumanizeResult } from "@/lib/writing-review/document-humanizer";
 import type { RyneModelSpec } from "@/lib/writing-review/ryne-models";
-import type { DetectorId } from "@/lib/writing-review/types";
+import type { DetectorId, DetectorScore } from "@/lib/writing-review/types";
 
-type Studio = "humanizer" | "report";
+type DocView = "humanized" | "original" | "side";
 
 const FALLBACK_MODELS: RyneModelSpec[] = [
   { id: "apex", label: "Apex", pricePer1kUsd: 0.5, recommended: true },
@@ -66,10 +69,27 @@ interface StandaloneConfig {
   maxWords: number;
 }
 
+/** One pill per detector brand — a scored Beast Mode entry beats the
+ *  same provider's unrun tile, so `Ryne AI` never appears twice. */
+function dedupeScorePills(scores: DetectorScore[]): DetectorScore[] {
+  const rank = (s: DetectorScore) => s.status === "SCORED" ? 0 : s.status === "ERROR" ? 1 : 2;
+  const out = new Map<string, DetectorScore>();
+  for (const s of scores) {
+    if (!detectorTileVisible(s)) continue;
+    const label = DETECTOR_NAMES[s.detector] ?? s.detector;
+    const prev = out.get(label);
+    if (!prev || rank(s) < rank(prev)) out.set(label, s);
+  }
+  return [...out.values()];
+}
+
 export function StandaloneStudio() {
-  const [tab, setTab] = useState<Studio>("humanizer");
   const [config, setConfig] = useState<StandaloneConfig | null>(null);
   const [configError, setConfigError] = useState("");
+
+  // context bar — optional, feeds the QA advisor
+  const [ctxUniversity, setCtxUniversity] = useState("");
+  const [ctxProgram, setCtxProgram] = useState("");
 
   const [input, setInput] = useState("");
   const [humanized, setHumanized] = useState<string | null>(null);
@@ -81,16 +101,29 @@ export function StandaloneStudio() {
   const [copied, setCopied] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
-  // detection
-  const [checkTarget, setCheckTarget] = useState<"original" | "humanized">("original");
+  // document workspace
+  const [docView, setDocView] = useState<DocView>("humanized");
+  const [fullTextEdit, setFullTextEdit] = useState(false);
   const [editableText, setEditableText] = useState("");
   const [ft, setFt] = useState<FineTuneState>(defaultFineTune());
-  const [paraMode, setParaMode] = useState<"edit" | "finetune">("edit");
+  const [locked, setLocked] = useState<Set<number>>(new Set());
+  const [highlightPara, setHighlightPara] = useState<number | null>(null);
+
+  // detection
+  const [checkTarget, setCheckTarget] = useState<"original" | "humanized">("original");
+  const [detectorsOpen, setDetectorsOpen] = useState(false);
   const [selected, setSelected] = useState<string[]>([]);
   const [checking, setChecking] = useState(false);
   const [report, setReport] = useState<any | null>(null);
   const [reportError, setReportError] = useState("");
   const [history, setHistory] = useState<any[]>([]);
+  const [historyOpen, setHistoryOpen] = useState(false);
+
+  // QA advisor
+  const [audit, setAudit] = useState<(QaAudit & { text: string }) | null>(null);
+  const [auditBusy, setAuditBusy] = useState(false);
+  const [auditError, setAuditError] = useState("");
+  const [batchBusy, setBatchBusy] = useState(false);
 
   const models = config?.models ?? FALLBACK_MODELS;
   const maxWords = config?.maxWords ?? 5_000;
@@ -121,7 +154,23 @@ export function StandaloneStudio() {
     if (!modeChosen) setMode(words > 500 ? recommended : "balanced");
   }, [words, modeChosen, recommended]);
 
-  const checkedText = checkTarget === "humanized" && humanized != null ? humanized : input;
+  const checkedText = checkTarget === "humanized" && humanized != null ? editableText : input;
+  const detectionStale = !!report && report.text !== checkedText;
+  const auditStale = !!audit && audit.text !== editableText;
+
+  const findings = report ? aggregateFindings(report.text, report.passages ?? [], report.scores ?? []) : null;
+  const flaggedSentences: ParaFlaggedSentence[] = useMemo(() =>
+    (findings?.findings ?? []).map((f: any) => ({
+      text: f.text,
+      detectors: (f.detectors ?? []).map((d: any) => DETECTOR_NAMES[d.detector as DetectorId] ?? d.detector),
+    })), [findings]);
+  const scorePills = useMemo(() => dedupeScorePills(report?.scores ?? []), [report]);
+  const paras = useMemo(() => editableText.split(/\n{2,}/), [editableText]);
+
+  const resetWorkspace = () => {
+    setHumanized(null); setHumanizeResult(null); setReport(null); setAudit(null);
+    setLocked(new Set()); setHighlightPara(null); setFullTextEdit(false);
+  };
 
   async function onUpload(e: React.ChangeEvent<HTMLInputElement>) {
     const f = e.target.files?.[0];
@@ -129,11 +178,10 @@ export function StandaloneStudio() {
     if (!f) return;
     setError("");
     try {
-      const text = /\.docx$/i.test(f.name)
-        ? await extractDocxText(f)
-        : await f.text();
+      const text = /\.docx$/i.test(f.name) ? await extractDocxText(f) : await f.text();
       if (!text.trim()) throw new Error("The file contained no readable text");
       setInput(text);
+      resetWorkspace();
     } catch (err: any) {
       setError(err?.message || "Could not read that file");
     }
@@ -145,7 +193,7 @@ export function StandaloneStudio() {
     if (!window.confirm(
       `Humanize this text with Ryne ${m?.label ?? mode}?\n\n` +
       `${words.toLocaleString()} words will be sent to Ryne AI for rewriting (~${fmtUsd(est)} plus any retries). ` +
-      `The humanized text is then sent to OpenAI for a surgical proofread. Continue?`
+      `Afterwards you can run AI detection and the read-only OpenAI QA audit. Continue?`
     )) return;
     setRunning(true); setError("");
     try {
@@ -162,6 +210,8 @@ export function StandaloneStudio() {
       setHumanizeResult(data.result);
       setEditableText(data.result.content);
       setCheckTarget("humanized");
+      setDocView("humanized");
+      setReport(null); setAudit(null); setLocked(new Set());
     } catch (e: any) {
       setError(e?.message || "Humanization failed");
     } finally {
@@ -169,30 +219,28 @@ export function StandaloneStudio() {
     }
   }
 
-  async function onExport(format: "docx" | "pdf") {
-    const text = (checkTarget === "humanized" ? editableText : humanized ?? input) || input;
+  async function onExportDocx() {
     const res = await fetch("/api/standalone-studio/export", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ content: text, format, title: "Humanizer & AI Check" }),
+      body: JSON.stringify({ content: editableText || input, format: "docx", title: "Humanizer & AI Check" }),
     });
     if (!res.ok) { const d = await res.json().catch(() => ({})); setError(d.error || "Export failed"); return; }
-    download(await res.blob(), `humanized.${format}`);
+    download(await res.blob(), "humanized.docx");
   }
 
   async function onCheck() {
     if (!selected.length) return;
     setChecking(true); setReportError(""); setReport(null);
     try {
-      const text = checkTarget === "humanized" ? editableText : input;
       const res = await fetch("/api/standalone-studio/detect", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ content: text, detectors: selected, confirmPaid: true, operationId: crypto.randomUUID() }),
+        body: JSON.stringify({ content: checkedText, detectors: selected, confirmPaid: true, operationId: crypto.randomUUID() }),
       });
       const data = await res.json();
       if (!res.ok && !data.detection) throw new Error(data.error || "Check failed");
-      setReport({ ...data.detection, detectors: selected, text });
+      setReport({ ...data.detection, detectors: selected, text: checkedText });
       if (data.detection) {
-        const entry = { id: crypto.randomUUID(), checkedAt: data.detection.checkedAt, detectors: selected, scores: data.detection.scores, target: checkTarget, words: countWords(text) };
+        const entry = { id: crypto.randomUUID(), checkedAt: data.detection.checkedAt, detectors: selected, scores: data.detection.scores, target: checkTarget, words: countWords(checkedText) };
         const next = [entry, ...history].slice(0, MAX_HISTORY);
         setHistory(next);
         try { localStorage.setItem(HISTORY_KEY, JSON.stringify(next)); } catch { /* storage full — history skipped */ }
@@ -206,6 +254,66 @@ export function StandaloneStudio() {
     }
   }
 
+  async function onQaAudit() {
+    setAuditBusy(true); setAuditError("");
+    try {
+      const res = await fetch("/api/writing-review/qa-audit", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          originalText: input || undefined,
+          humanizedText: editableText,
+          context: {
+            targetUniversity: ctxUniversity || undefined,
+            program: ctxProgram || undefined,
+            country: ft.country || undefined,
+          },
+          detectionFlags: {
+            scores: report?.scores ?? undefined,
+            flaggedSentences: flaggedSentences,
+          },
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { setAuditError(data.error || "The QA check failed — try again."); return; }
+      setAudit({ ...data, text: editableText });
+    } catch {
+      setAuditError("Network error — the audit could not be completed.");
+    } finally {
+      setAuditBusy(false);
+    }
+  }
+
+  /** One Ryne re-humanize call per recommended paragraph — sequential
+   *  so each ledger operation settles cleanly. Locked paragraphs and
+   *  out-of-range indices are skipped. */
+  async function onRehumanizeRecommended() {
+    if (!audit) return;
+    const targets = audit.recommendedRyneParagraphs
+      .filter(i => i >= 0 && i < paras.length && !locked.has(i));
+    if (!targets.length) return;
+    setBatchBusy(true);
+    const next = [...paras];
+    for (const i of targets) {
+      const action = audit.paragraphFindings.find(f => f.paragraphIndex === i)?.recommendedAction ?? "";
+      const pm = action === "rehumanize_titan" ? "titan" : action === "rehumanize_apex" ? "apex" : action === "rehumanize_balanced" ? "balanced" : mode;
+      try {
+        const res = await fetch("/api/writing-review/rehumanize-paragraph", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            paragraphText: next[i], originalParagraph: input.split(/\n{2,}/)[i],
+            mode: pm, fineTune: ft, country: ft.country || undefined,
+            operationId: crypto.randomUUID(),
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.rewrittenParagraph) next[i] = data.rewrittenParagraph;
+      } catch { /* one paragraph failing never blocks the rest */ }
+    }
+    setEditableText(next.join("\n\n"));
+    setAudit(null); // findings no longer match the new text — re-audit
+    setBatchBusy(false);
+  }
+
   async function onReportPdf() {
     if (!report) return;
     const res = await fetch("/api/standalone-studio/report-pdf", {
@@ -216,253 +324,284 @@ export function StandaloneStudio() {
     download(await res.blob(), "ai-detection-report.pdf");
   }
 
-  const findings = report ? aggregateFindings(report.text, report.passages ?? [], report.scores ?? []) : null;
-  const proofread = humanizeResult?.proofreadPatchesApplied ?? 0;
+  const batchTargets = audit
+    ? audit.recommendedRyneParagraphs.filter(i => i < paras.length && !locked.has(i))
+    : [];
+  const batchWords = batchTargets.reduce((n, i) => n + countWords(paras[i] ?? ""), 0);
+  const batchCost = batchTargets.reduce((n, i) => {
+    const action = audit?.paragraphFindings.find(f => f.paragraphIndex === i)?.recommendedAction ?? "";
+    const pm = action === "rehumanize_titan" ? "titan" : action === "rehumanize_apex" ? "apex" : "balanced";
+    return n + (countWords(paras[i] ?? "") / 1000) * (models.find(m => m.id === pm)?.pricePer1kUsd ?? 0.5);
+  }, 0);
 
   return (
     <PageContainer>
-      <div className="max-w-5xl mx-auto space-y-5">
+      <div className="max-w-6xl mx-auto space-y-4">
         <div>
           <h1 className="text-xl font-semibold text-dvivid-text-primary">Humanizer &amp; AI Check</h1>
           <p className="text-sm text-dvivid-text-secondary mt-1">
-            Paste or upload an externally-written SOP — humanize it and run AI detection without creating a student or application.
+            Paste or upload an externally-written SOP — Ryne humanizes it, detectors score it, and a read-only OpenAI audit tells you what still needs fixing.
           </p>
         </div>
         {configError && <Notice tone="warning">{configError} — using built-in defaults.</Notice>}
-
-        {/* ---------- Input ---------- */}
-        <div className="border border-dvivid-border rounded-card bg-white p-4 space-y-3">
-          <div className="flex items-center justify-between flex-wrap gap-2">
-            <span className="text-sm font-semibold text-dvivid-text-primary">SOP text</span>
-            <div className="flex items-center gap-3 text-xs text-dvivid-text-muted">
-              <span>{words.toLocaleString()} / {maxWords.toLocaleString()} words · {countSentences(input)} sentences</span>
-              <button type="button" onClick={() => fileRef.current?.click()}
-                className="px-2.5 py-1 rounded border border-dvivid-border-light text-dvivid-text-secondary hover:bg-gray-50 font-medium">
-                Upload .docx / .txt
-              </button>
-              <input ref={fileRef} type="file" accept=".txt,.docx" className="hidden" onChange={onUpload} />
-            </div>
-          </div>
-          <textarea
-            value={input}
-            onChange={e => { setInput(e.target.value); setHumanized(null); setHumanizeResult(null); setReport(null); }}
-            placeholder="Paste the SOP text here — paragraphs separated by blank lines…"
-            className="w-full min-h-[180px] px-3 py-2.5 text-sm border border-dvivid-border-light rounded-input focus-ring leading-relaxed resize-y"
-          />
-          {words > maxWords && <Notice tone="error">This text is over the {maxWords.toLocaleString()}-word limit.</Notice>}
-        </div>
-
-        <TabBar<Studio>
-          tabs={[{ id: "humanizer", label: "Humanizer" }, { id: "report", label: "AI Detection Report" }]}
-          value={tab} onChange={setTab} label="Studio"
-        />
-
         {error && <Notice tone="error">{error}</Notice>}
 
-        {/* ---------- Humanizer tab ---------- */}
-        {tab === "humanizer" && (
-          <div className="space-y-4">
+        {/* ---------- Top compact context bar ---------- */}
+        <div className="border border-dvivid-border rounded-card bg-white px-3 py-2.5 flex flex-wrap items-center gap-2">
+          <input value={ctxUniversity} onChange={e => setCtxUniversity(e.target.value)}
+            placeholder="Target University (optional)" maxLength={200}
+            className="flex-1 min-w-[140px] border border-dvivid-border-light rounded-input px-2 py-1 text-xs focus:outline-none focus-visible:shadow-focus" />
+          <input value={ctxProgram} onChange={e => setCtxProgram(e.target.value)}
+            placeholder="Program (optional)" maxLength={200}
+            className="flex-1 min-w-[120px] border border-dvivid-border-light rounded-input px-2 py-1 text-xs focus:outline-none focus-visible:shadow-focus" />
+          <select value={mode} onChange={e => { setMode(e.target.value); setModeChosen(true); }} disabled={running}
+            className="px-2 py-1 text-xs border border-dvivid-border-light rounded-input bg-white text-dvivid-text-primary">
+            {models.map(m => (
+              <option key={m.id} value={m.id}>
+                {m.label}{m.recommended ? " (Recommended)" : ""} · ${m.pricePer1kUsd.toFixed(2)}/1K
+              </option>
+            ))}
+          </select>
+          <button type="button" onClick={() => fileRef.current?.click()}
+            className="px-2.5 py-1 rounded border border-dvivid-border-light text-dvivid-text-secondary hover:bg-gray-50 text-xs font-medium">
+            Upload .docx / .txt
+          </button>
+          <input ref={fileRef} type="file" accept=".txt,.docx" className="hidden" onChange={onUpload} />
+          <span className="text-xs text-dvivid-text-muted whitespace-nowrap">
+            {words.toLocaleString()}/{maxWords.toLocaleString()} words
+          </span>
+        </div>
+
+        {humanized == null ? (
+          /* ---------- Pre-humanize: input + CTA ---------- */
+          <div className="space-y-3">
+            <div className="border border-dvivid-border rounded-card bg-white p-4 space-y-3">
+              <div className="flex items-center justify-between flex-wrap gap-2">
+                <span className="text-sm font-semibold text-dvivid-text-primary">SOP text</span>
+                <span className="text-xs text-dvivid-text-muted">
+                  {countSentences(input)} sentences
+                </span>
+              </div>
+              <textarea
+                value={input}
+                onChange={e => { setInput(e.target.value); resetWorkspace(); }}
+                placeholder="Paste the SOP text here — paragraphs separated by blank lines…"
+                className="w-full min-h-[220px] px-3 py-2.5 text-sm border border-dvivid-border-light rounded-input focus-ring leading-relaxed resize-y"
+              />
+              {words > maxWords && <Notice tone="error">This text is over the {maxWords.toLocaleString()}-word limit.</Notice>}
+            </div>
+            <FineTuneBar value={ft} onChange={setFt} mode={mode} writingDnaAvailable={!!input.trim()} />
             <div className="flex items-center gap-3 flex-wrap">
-              <label className="text-sm text-dvivid-text-secondary whitespace-nowrap">Humanizer model</label>
-              <select
-                value={mode}
-                onChange={e => { setMode(e.target.value); setModeChosen(true); }}
-                disabled={running}
-                className="px-2.5 py-1.5 text-sm border border-dvivid-border-light rounded-input bg-white text-dvivid-text-primary"
-              >
-                {models.map(m => (
-                  <option key={m.id} value={m.id}>
-                    {m.label}{m.recommended ? " (Recommended)" : ""}{m.autoDetected ? " — New (Auto-detected)" : ""} · ${m.pricePer1kUsd.toFixed(2)}/1K
-                  </option>
-                ))}
-              </select>
               <PrimaryButton onClick={onHumanize} disabled={running || !input.trim() || words > maxWords}>
                 {running ? "Humanizing…" : "Humanize Document"}
               </PrimaryButton>
+              {words > 500 && !modeChosen && (
+                <p className="text-xs text-dvivid-text-muted">{(models.find(m => m.recommended)?.label ?? "Titan")} is recommended for full-length SOPs.</p>
+              )}
             </div>
-            {words > 500 && !modeChosen && (
-              <p className="text-xs text-dvivid-text-muted">{(models.find(m => m.recommended)?.label ?? "Titan")} is recommended for full-length SOPs.</p>
-            )}
-
-            <FineTuneBar value={ft} onChange={setFt} mode={mode}
-              writingDnaAvailable={!!input.trim()} />
-
-            {humanized != null && (
-              <div className="grid md:grid-cols-2 gap-4">
-                <div className="border border-dvivid-border rounded-card bg-white p-4">
-                  <p className="text-xs font-semibold text-dvivid-text-muted mb-2">Original SOP · {countWords(input)} words</p>
-                  <div className="text-sm leading-relaxed whitespace-pre-wrap max-h-[420px] overflow-y-auto text-dvivid-text-secondary">{input}</div>
-                </div>
-                <div className="border border-dvivid-primary/30 rounded-card bg-white p-4">
-                  <div className="flex items-center gap-2 mb-2 flex-wrap">
-                    <p className="text-xs font-semibold text-dvivid-text-primary">
-                      Humanized SOP <span className="font-normal text-dvivid-text-muted">· Ryne {models.find(m => m.id === humanizeResult?.mode)?.label ?? humanizeResult?.mode}</span>
-                    </p>
-                    {proofread > 0 && (
-                      <span
-                        className="px-1.5 py-0.5 rounded bg-dvivid-success-light text-dvivid-success text-[11px] font-medium cursor-help"
-                        title={(humanizeResult?.proofreadSummary ?? []).map(p => `${p.category}: "${p.find}" → "${p.replace}"`).join("\n")}
-                      >
-                        {proofread} grammar/fact fixes applied automatically
-                      </span>
-                    )}
-                  </div>
-                  {humanizeResult?.proofreadSkipped && (
-                    <Notice tone="warning">
-                      {humanizeResult.proofreadWarning ?? "Post-humanize polish was skipped due to an AI service error — review the draft carefully before using it."}
-                    </Notice>
+          </div>
+        ) : (
+          /* ---------- 2-column workspace ---------- */
+          <div className="grid lg:grid-cols-5 gap-4 items-start">
+            {/* LEFT (~60%) — interactive document workspace */}
+            <div className="lg:col-span-3 space-y-3 min-w-0">
+              <div className="border border-dvivid-border rounded-card bg-white">
+                <div className="flex items-center gap-2 px-3 py-2 border-b border-dvivid-border-light flex-wrap">
+                  <TabBar<DocView>
+                    tabs={[
+                      { id: "humanized", label: "Humanized (Active)" },
+                      { id: "original", label: "Original" },
+                      { id: "side", label: "Side-by-Side" },
+                    ]}
+                    value={docView} onChange={setDocView} label="Document view"
+                  />
+                  {docView === "humanized" && (
+                    <button type="button" onClick={() => setFullTextEdit(!fullTextEdit)}
+                      className={`ml-auto px-2.5 py-1 text-xs font-medium rounded-button border ${fullTextEdit ? "border-dvivid-primary/50 bg-dvivid-primary-light text-dvivid-primary" : "border-dvivid-border-light text-dvivid-text-secondary hover:text-dvivid-primary"}`}>
+                      {fullTextEdit ? "Paragraph cards" : "Edit full text"}
+                    </button>
                   )}
-                  {(humanizeResult?.wordCountNotice || (humanizeResult?.corruptionWarnings?.length ?? 0) > 0) && (
+                  <span className={`${docView === "humanized" ? "" : "ml-auto"} text-xs text-dvivid-text-muted`}>
+                    {countWords(editableText).toLocaleString()} words · Ryne {models.find(m => m.id === humanizeResult?.mode)?.label ?? humanizeResult?.mode}
+                  </span>
+                </div>
+
+                {(humanizeResult?.wordCountNotice || (humanizeResult?.corruptionWarnings?.length ?? 0) > 0) && (
+                  <div className="px-3 pt-3">
                     <Notice tone="warning">
                       {humanizeResult?.wordCountNotice ? `${humanizeResult.wordCountNotice} ` : ""}
                       {(humanizeResult?.corruptionWarnings?.length ?? 0) > 0 &&
-                        `${humanizeResult!.corruptionWarnings.length} issue(s) to check: ${humanizeResult!.corruptionWarnings.map((w: CorruptionWarning) => `section ${w.sectionIndex + 1} — ${w.reason}`).join("; ")}. Edit below before using.`}
+                        `${humanizeResult!.corruptionWarnings.length} issue(s) to check: ${humanizeResult!.corruptionWarnings.map((w: CorruptionWarning) => `section ${w.sectionIndex + 1} — ${w.reason}`).join("; ")}.`}
                     </Notice>
-                  )}
-                  <div className="mb-2 flex items-center gap-1.5">
-                    <button type="button" onClick={() => setParaMode("edit")}
-                      className={`px-2.5 py-1 text-xs font-medium rounded-button border ${paraMode === "edit" ? "border-dvivid-primary/50 bg-dvivid-primary-light text-dvivid-primary" : "border-dvivid-border-light text-dvivid-text-secondary hover:text-dvivid-primary"}`}>
-                      Edit full text
-                    </button>
-                    <button type="button" onClick={() => setParaMode("finetune")}
-                      className={`px-2.5 py-1 text-xs font-medium rounded-button border ${paraMode === "finetune" ? "border-dvivid-primary/50 bg-dvivid-primary-light text-dvivid-primary" : "border-dvivid-border-light text-dvivid-text-secondary hover:text-dvivid-primary"}`}>
-                      ✦ Fine-tune paragraphs
-                    </button>
-                    <span className="ml-auto text-xs text-dvivid-text-muted">{countWords(editableText).toLocaleString()} words</span>
                   </div>
-                  {paraMode === "edit" ? (
+                )}
+
+                <div className="p-4 max-h-[70vh] overflow-y-auto">
+                  {docView === "original" && (
+                    <div className="space-y-3 text-[15px] leading-relaxed text-dvivid-text-secondary">
+                      {input.split(/\n{2,}/).map((p, i) => <p key={i} className="whitespace-pre-wrap">{p}</p>)}
+                    </div>
+                  )}
+                  {docView === "humanized" && (fullTextEdit ? (
                     <textarea
                       value={editableText}
-                      onChange={e => setEditableText(e.target.value)}
-                      className="w-full min-h-[380px] text-sm leading-relaxed text-dvivid-text-primary whitespace-pre-wrap border-0 focus:outline-none resize-y"
+                      onChange={e => { setEditableText(e.target.value); setAudit(a => a ? { ...a } : a); }}
+                      className="w-full min-h-[420px] text-sm leading-relaxed text-dvivid-text-primary whitespace-pre-wrap border-0 focus:outline-none resize-y"
                     />
                   ) : (
-                    <div className="max-h-[420px] overflow-y-auto">
-                      <ParagraphPolisher text={editableText} originalText={input}
-                        onChange={setEditableText} country={ft.country || undefined} />
+                    <ParagraphTools
+                      text={editableText}
+                      originalText={input}
+                      onChange={setEditableText}
+                      flaggedSentences={checkTarget === "humanized" ? flaggedSentences : []}
+                      findings={auditStale ? [] : (audit?.paragraphFindings ?? [])}
+                      locked={locked}
+                      onToggleLock={i => setLocked(s => { const n = new Set(s); n.has(i) ? n.delete(i) : n.add(i); return n; })}
+                      highlightIndex={highlightPara}
+                      models={models}
+                      country={ft.country || undefined}
+                      fineTune={ft}
+                    />
+                  ))}
+                  {docView === "side" && (
+                    <div className="grid md:grid-cols-2 gap-4">
+                      <div className="space-y-3 text-sm leading-relaxed text-dvivid-text-secondary">
+                        <p className="text-[10px] font-semibold uppercase tracking-wide text-dvivid-text-muted">Original</p>
+                        {input.split(/\n{2,}/).map((p, i) => <p key={i} className="whitespace-pre-wrap">{p}</p>)}
+                      </div>
+                      <div className="space-y-3 text-sm leading-relaxed text-dvivid-text-primary border-l border-dvivid-border-light pl-4">
+                        <p className="text-[10px] font-semibold uppercase tracking-wide text-dvivid-text-muted">Humanized</p>
+                        {paras.map((p, i) => <p key={i} className="whitespace-pre-wrap">{p}</p>)}
+                      </div>
                     </div>
                   )}
                 </div>
               </div>
-            )}
+            </div>
 
-            {humanized != null && (
-              <div className="flex items-center gap-3 flex-wrap">
-                <SecondaryButton onClick={() => { navigator.clipboard.writeText(editableText); setCopied(true); setTimeout(() => setCopied(false), 2000); }}>
-                  {copied ? "✓ Copied" : "Copy Text"}
+            {/* RIGHT (~40%) — sticky action rail */}
+            <div className="lg:col-span-2 space-y-4 lg:sticky lg:top-4">
+              {/* Card 1 — compact AI detection */}
+              <div className="border border-dvivid-border rounded-card bg-white p-4 space-y-3">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <p className="text-sm font-semibold text-dvivid-text-primary">AI Detection</p>
+                  {humanized != null && (
+                    <div className="inline-flex p-0.5 rounded-button border border-dvivid-border" role="group" aria-label="Check which text">
+                      {(["original", "humanized"] as const).map(t => (
+                        <button key={t} type="button" onClick={() => setCheckTarget(t)}
+                          className={`px-2 py-0.5 text-[11px] font-medium rounded-button transition-colors ${checkTarget === t ? "bg-dvivid-primary text-white" : "text-dvivid-text-secondary hover:bg-gray-50"}`}>
+                          {t === "original" ? "Original" : "Humanized"}
+                          </button>
+                      ))}
+                    </div>
+                  )}
+                  {detectionStale && (
+                    <span className="px-1.5 py-0.5 rounded-sm bg-amber-50 border border-amber-200 text-[10px] font-semibold text-amber-700">
+                      Text changed — re-run
+                    </span>
+                  )}
+                </div>
+
+                {scorePills.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {scorePills.map((s) => {
+                      const verdict = detectorVerdict(s);
+                      return (
+                        <span key={s.detector}
+                          title={s.error?.message ?? s.note ?? undefined}
+                          className={`inline-flex items-center gap-1 px-2 py-1 rounded-input border text-xs font-medium ${
+                            s.status === "SCORED"
+                              ? verdict === "AI" ? "border-red-300 bg-red-50 text-red-700"
+                                : verdict === "HUMAN" ? "border-dvivid-success/40 bg-dvivid-success-light text-dvivid-success"
+                                : "border-amber-300 bg-amber-50 text-amber-700"
+                              : "border-amber-300 bg-amber-50 text-amber-800"}`}>
+                          {DETECTOR_NAMES[s.detector] ?? s.detector}
+                          {s.status === "SCORED" && typeof s.scorePercent === "number"
+                            ? ` ${Math.round(s.scorePercent)}%`
+                            : ` · ${detectorErrorLabel(s) ?? "Not checked"}`}
+                        </span>
+                      );
+                    })}
+                  </div>
+                )}
+                {findings && findings.flaggedSentences > 0 && (
+                  <p className="text-[11px] text-dvivid-text-secondary">
+                    {findings.flaggedSentences} of {findings.totalSentences} sentences flagged — highlighted on the document.
+                  </p>
+                )}
+
+                <button type="button" onClick={() => setDetectorsOpen(!detectorsOpen)} aria-expanded={detectorsOpen}
+                  className="text-[11px] font-medium text-dvivid-text-muted hover:text-dvivid-primary">
+                  {detectorsOpen ? "▾ Hide detector choices" : `+ Choose detectors (${selected.length} selected)`}
+                </button>
+                {detectorsOpen && (
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    {descriptors.filter(d => runnable.has(d.detector)).map(d => (
+                      <label key={d.detector} className={`flex items-center gap-1.5 px-2 py-1 rounded-input border text-[11px] font-medium cursor-pointer ${selected.includes(d.detector) ? "border-dvivid-primary/40 bg-dvivid-primary-light text-dvivid-primary" : "border-dvivid-border-light text-dvivid-text-secondary hover:bg-gray-50"}`}>
+                        <input type="checkbox" className="accent-dvivid-primary"
+                          checked={selected.includes(d.detector)}
+                          onChange={e => setSelected(s => e.target.checked ? [...s, d.detector] : s.filter(x => x !== d.detector))} />
+                        {DETECTOR_NAMES[d.detector] ?? d.name}
+                      </label>
+                    ))}
+                  </div>
+                )}
+
+                <SecondaryButton onClick={onCheck} disabled={checking || !selected.length || !checkedText.trim()} className="w-full">
+                  {checking ? "Checking…" : report ? "Re-run Detection" : "Run AI Detection"}
                 </SecondaryButton>
-                <SecondaryButton onClick={() => { setCheckTarget("humanized"); setTab("report"); }}>
-                  Use as Input for AI Check
-                </SecondaryButton>
-                <SecondaryButton onClick={() => onExport("docx")}>Export DOCX</SecondaryButton>
-                <SecondaryButton onClick={() => onExport("pdf")}>Export PDF</SecondaryButton>
+                {reportError && <p className="text-[11px] text-dvivid-error">{reportError}</p>}
               </div>
-            )}
+
+              {/* Card 2 — read-only QA advisor */}
+              <QaAdvisorCard
+                audit={audit}
+                busy={auditBusy}
+                stale={auditStale}
+                error={auditError}
+                onRun={onQaAudit}
+                onJumpToParagraph={i => { setDocView("humanized"); setFullTextEdit(false); setHighlightPara(i); setTimeout(() => setHighlightPara(null), 2500); }}
+                onRehumanizeRecommended={onRehumanizeRecommended}
+                batchWords={batchWords}
+                batchCostUsd={batchCost}
+                batchBusy={batchBusy}
+              />
+
+              {/* Card 3 — finish line */}
+              <div className="border border-dvivid-border rounded-card bg-white p-4 space-y-2">
+                <p className="text-sm font-semibold text-dvivid-text-primary">Finish</p>
+                <div className="grid grid-cols-1 gap-2">
+                  <SecondaryButton onClick={() => { navigator.clipboard.writeText(editableText); setCopied(true); setTimeout(() => setCopied(false), 2000); }}>
+                    {copied ? "✓ Copied" : "Copy Final SOP"}
+                  </SecondaryButton>
+                  <SecondaryButton onClick={onExportDocx}>Download .docx</SecondaryButton>
+                  <SecondaryButton onClick={onReportPdf} disabled={!report}>
+                    Download AI Report PDF
+                  </SecondaryButton>
+                </div>
+              </div>
+            </div>
           </div>
         )}
 
-        {/* ---------- AI Detection tab ---------- */}
-        {tab === "report" && (
-          <div className="space-y-4">
-            <div className="flex items-center gap-4 flex-wrap">
-              <div className="inline-flex p-0.5 rounded-button border border-dvivid-border bg-white" role="group" aria-label="Check which text">
-                {(["original", "humanized"] as const).map(t => (
-                  <button key={t} type="button"
-                    disabled={t === "humanized" && humanized == null}
-                    onClick={() => setCheckTarget(t)}
-                    className={`px-3 py-1 text-xs font-medium rounded-button transition-colors ${checkTarget === t ? "bg-dvivid-primary text-white" : "text-dvivid-text-secondary hover:bg-gray-50 disabled:opacity-40"}`}>
-                    {t === "original" ? "Original" : "Humanized"}
-                  </button>
-                ))}
-              </div>
-              <span className="text-xs text-dvivid-text-muted">{countWords(checkedText).toLocaleString()} words will be checked</span>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              {descriptors.filter(d => runnable.has(d.detector)).map(d => (
-                <label key={d.detector} className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-input border text-xs font-medium cursor-pointer ${selected.includes(d.detector) ? "border-dvivid-primary/40 bg-dvivid-primary-light text-dvivid-primary" : "border-dvivid-border-light text-dvivid-text-secondary hover:bg-gray-50"}`}>
-                  <input
-                    type="checkbox"
-                    className="accent-dvivid-primary"
-                    checked={selected.includes(d.detector)}
-                    onChange={e => setSelected(s => e.target.checked ? [...s, d.detector] : s.filter(x => x !== d.detector))}
-                  />
-                  {DETECTOR_NAMES[d.detector] ?? d.name}
-                </label>
-              ))}
-              <SecondaryButton onClick={onCheck} disabled={checking || !selected.length || !checkedText.trim()}>
-                {checking ? "Checking…" : "Run Report"}
-              </SecondaryButton>
-            </div>
-            {reportError && <Notice tone="error">{reportError}</Notice>}
-
-            {report && (
-              <div className="space-y-4">
-                {(report.scores ?? []).length > 0 && (report.scores ?? []).every((s: any) => s.status === "ERROR") && (
-                  <Notice tone="error">
-                    Every requested detector failed to respond. {(report.scores ?? []).some((s: any) => s.error?.code === "INSUFFICIENT_CREDITS" || s.error?.code === "UPGRADE_REQUIRED")
-                      ? "The detection provider account is out of credits — contact an admin to top it up, then retry."
-                      : "This is usually temporary — wait a moment and run the report again."}
-                  </Notice>
-                )}
-                <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                  {(report.scores ?? []).map((s: any) => {
-                    const verdict = detectorVerdict(s);
-                    const logo = getDetectorLogoPath(s.detector);
-                    return (
-                      <div key={s.detector} className="border border-dvivid-border rounded-card bg-white p-4 flex items-center gap-3">
-                        <img src={logo} alt="" className="w-8 h-8 object-contain" onError={e => { (e.target as HTMLImageElement).style.display = "none"; }} />
-                        <div className="flex-1 min-w-0">
-                          <p className="text-sm font-semibold text-dvivid-text-primary">{DETECTOR_NAMES[s.detector as DetectorId] ?? s.detector}</p>
-                          <p className="text-xs text-dvivid-text-muted" title={s.error?.message ?? undefined}>
-                            {s.status === "SCORED"
-                              ? (verdict ? `${verdict === "AI" ? "Likely AI" : verdict === "HUMAN" ? "Likely human" : "Mixed"}` : "Scored")
-                              : s.status === "ERROR" ? (detectorErrorLabel(s) ?? "Provider error — retry") : "Not checked"}
-                          </p>
-                        </div>
-                        <Gauge percent={s.status === "SCORED" ? s.scorePercent : undefined} size={52} />
-                      </div>
-                    );
-                  })}
-                </div>
-
-                {findings && findings.flaggedSentences > 0 && (
-                  <div className="border border-dvivid-border rounded-card bg-white p-4">
-                    <p className="text-sm font-semibold text-dvivid-text-primary mb-2">
-                      {findings.flaggedSentences} of {findings.totalSentences} sentences flagged
-                    </p>
-                    <div className="text-sm leading-relaxed max-h-[300px] overflow-y-auto space-y-1.5 text-dvivid-text-secondary">
-                      {findings.findings.map((f: any, i: number) => (
-                        <p key={i} className="bg-red-50/70 rounded px-2 py-1">
-                          {f.text}
-                          <span className="ml-2 text-[11px] text-dvivid-text-muted">
-                            {f.detectors.map((d: any) => DETECTOR_NAMES[d.detector as DetectorId] ?? d.detector).join(", ")}
-                          </span>
-                        </p>
-                      ))}
-                    </div>
+        {/* ---------- Report history (collapsible footer) ---------- */}
+        {history.length > 0 && (
+          <div className="border border-dvivid-border rounded-card bg-white">
+            <button type="button" onClick={() => setHistoryOpen(!historyOpen)} aria-expanded={historyOpen}
+              className="w-full flex items-center gap-2 px-4 py-2.5 text-left hover:bg-dvivid-surface-alt rounded-card">
+              <span className="text-sm font-semibold text-dvivid-text-primary">Report history (this browser)</span>
+              <span className={`ml-auto text-dvivid-text-muted text-xs transition-transform ${historyOpen ? "rotate-180" : ""}`}>▾</span>
+            </button>
+            {historyOpen && (
+              <div className="px-4 pb-4 space-y-1.5">
+                {history.map(h => (
+                  <div key={h.id} className="flex items-center justify-between text-xs text-dvivid-text-secondary">
+                    <span>{new Date(h.checkedAt).toLocaleString()} · {(h.detectors ?? []).map((d: string) => DETECTOR_NAMES[d as DetectorId] ?? d).join(", ")} · {h.target} · {h.words} words</span>
+                    <span className="text-dvivid-text-muted">
+                      {(h.scores ?? []).filter((s: any) => s.status === "SCORED").map((s: any) => `${DETECTOR_NAMES[s.detector as DetectorId] ?? s.detector} ${Math.round(s.scorePercent)}%`).join(" · ") || "no scores"}
+                    </span>
                   </div>
-                )}
-
-                <div className="flex items-center gap-3">
-                  <SecondaryButton onClick={onReportPdf}>Download PDF</SecondaryButton>
-                </div>
-              </div>
-            )}
-
-            {history.length > 0 && (
-              <div className="border border-dvivid-border rounded-card bg-white p-4">
-                <p className="text-sm font-semibold text-dvivid-text-primary mb-2">Report history (this browser)</p>
-                <div className="space-y-1.5">
-                  {history.map(h => (
-                    <div key={h.id} className="flex items-center justify-between text-xs text-dvivid-text-secondary">
-                      <span>{new Date(h.checkedAt).toLocaleString()} · {(h.detectors ?? []).map((d: string) => DETECTOR_NAMES[d as DetectorId] ?? d).join(", ")} · {h.target} · {h.words} words</span>
-                      <span className="text-dvivid-text-muted">
-                        {(h.scores ?? []).filter((s: any) => s.status === "SCORED").map((s: any) => `${DETECTOR_NAMES[s.detector as DetectorId] ?? s.detector} ${Math.round(s.scorePercent)}%`).join(" · ") || "no scores"}
-                      </span>
-                    </div>
-                  ))}
-                </div>
+                ))}
               </div>
             )}
           </div>

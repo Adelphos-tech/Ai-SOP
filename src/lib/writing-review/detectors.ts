@@ -172,6 +172,14 @@ export function ryneRewriteStatus(): RewriteProviderStatus {
   };
 }
 
+/** Whether a detector earns a tile at all. NOT_CONNECTED (no
+ *  credentials) and UNAVAILABLE (no supported API path) can never
+ *  produce a score — permanent placeholders, hidden everywhere.
+ *  SCORED/ERROR/PENDING are real states and stay. */
+export function detectorTileVisible(s: DetectorScore): boolean {
+  return s.status !== "NOT_CONNECTED" && s.status !== "UNAVAILABLE";
+}
+
 /** Short counselor-facing label for a non-scored tile. Distinguishes
  *  billing failures and provider errors from detectors that simply
  *  were not run — the raw provider detail stays in the tooltip. */

@@ -1,8 +1,8 @@
 // ============================================================
 // Humanizer Fine-Tune — counselor-facing presets normalized and
 // mapped server-side. The UI ships plain preset names; only this
-// module decides what they mean for Ryne `settings` (balanced only)
-// and the post-humanize proofreader (all modes).
+// module decides what they mean for Ryne `settings` (balanced only;
+// titan/apex ignore Ryne settings entirely).
 // ============================================================
 
 export const FINE_TUNE_STRENGTHS = ["conservative", "standard", "strong"] as const;
@@ -15,7 +15,7 @@ export interface HumanizerFineTune {
   strength: FineTuneStrength;
   lengthLock: FineTuneLengthLock;
   /** Free-form target country ("US", "Canada", …) — drives Ryne
-   *  `regionalStyle` on balanced and proofreader spelling everywhere. */
+   *  `regionalStyle` on balanced and the QA advisor's spelling check. */
   country?: string;
   useWritingDna: boolean;
 }
@@ -33,16 +33,6 @@ export const LENGTH_LOCK_RYNE: Record<FineTuneLengthLock, { lengthRatio: number;
   strict:   { lengthRatio: 0.96, maxLengthVariation: 5 },
   standard: { lengthRatio: 0.98, maxLengthVariation: 5 },
   flexible: { lengthRatio: 1.0,  maxLengthVariation: 15 },
-};
-
-/** Expansion share the proofreader trims back toward the original
- *  length: strict trims >8%, standard >12%, flexible skips aggressive
- *  trimming entirely (null). Applied on every mode — titan/apex have
- *  no Ryne settings, so the proofreader IS their length control. */
-export const LENGTH_LOCK_TRIM_SHARE: Record<FineTuneLengthLock, number | null> = {
-  strict: 0.08,
-  standard: 0.12,
-  flexible: null,
 };
 
 /** Clamp a raw request-body `fineTune` object to the allow-lists.
