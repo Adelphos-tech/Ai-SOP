@@ -8,7 +8,7 @@
 
 import { Buffer } from "buffer";
 import * as cheerio from 'cheerio';
-import { MONTH_NAME_TO_NUM, Section, ParsedExperience, generateId } from './cv-parser';
+import { Section, ParsedExperience, generateId } from './cv-shared';
 
 /** Canonical block types */
 export type CanonicalBlockType =
@@ -793,7 +793,7 @@ async function extractCanonicalBlocks(
       } catch (doclingError) {
         doclingUnavailable = true;
         // Docling unavailable - fall back to native pdf-parse
-        const { extractTextFromPDF } = await import("./cv-parser");
+        const { extractTextFromPDF } = await import("./cv-shared");
         const text = await extractTextFromPDF(buffer);
         initialBlocks = text.split("\n").map((line, idx) => ({
           text: line.trim(),
@@ -1112,7 +1112,7 @@ async function reconcileStructureWithPdfParse(
 ): Promise<CanonicalBlock[]> {
   try {
     // Get pdf-parse native text
-    const { extractTextFromPDF } = await import("./cv-parser");
+    const { extractTextFromPDF } = await import("./cv-shared");
     const pdfParseText = await extractTextFromPDF(buffer);
     
     if (!pdfParseText || pdfParseText.trim().length < 50) {
@@ -1327,104 +1327,6 @@ function textEquivalenceCheck(doclingText: string, pdfParseText: string): boolea
   } else {
     return normPdfParse.includes(normDocling);
   }
-}
-/**
- * Normalize experience date tokens to canonical format.
- * 
- * Input:
- * - fullMatch: the complete matched date string (e.g., "May 2024 - Present", "05/2020 - 08/2020")
- * - year1: month-name start year (group 1)
- * - year2: MM/YYYY start year (group 2)
- * - year3: month-name end year (group 3)
- * - year4: MM/YYYY end year (group 4)
- * - presentKeyword: "present"/"current"/"ongoing" keyword (group 5)
- * 
- * Returns { startDate, endDate } in canonical format:
- * - YYYY-MM when month is known (from month name or MM/YYYY)
- * - YYYY when year-only (no month)
- * - "" (empty) for "present"
- */
-function normalizeExperienceDates(
-  fullMatch: string,
-  year1: string | undefined,
-  year2: string | undefined,
-  year3: string | undefined,
-  year4: string | undefined,
-  presentKeyword: string | undefined
-): { startDate: string; endDate: string } {
-  let startDate = "";
-  let endDate = "";
-
-  // Start date: prefer MM/YYYY format (year2), then month-name format (year1)
-  if (year2) {
-    // Extract month from fullMatch for MM/YYYY format
-    const mmMatch = fullMatch.match(/^(\d{2})\/\d{4}/);
-    if (mmMatch) {
-      const month = mmMatch[1];
-      if (parseInt(month, 10) >= 1 && parseInt(month, 10) <= 12) {
-        startDate = `${year2}-${month}`;
-      } else {
-        startDate = year2;
-      }
-    } else {
-      startDate = year2;
-    }
-  } else if (year1) {
-    // Extract month name from fullMatch
-    const monthMatch = fullMatch.match(/^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*/i);
-    if (monthMatch) {
-      const monthKey = monthMatch[1].toLowerCase();
-      const monthNum = MONTH_NAME_TO_NUM[monthKey];
-      if (monthNum) {
-        startDate = `${year1}-${monthNum}`;
-      } else {
-        startDate = year1;
-      }
-    } else {
-      startDate = year1;
-    }
-  }
-
-   // End date: check for present first, then explicit end years
-   if (presentKeyword) {
-     endDate = ""; // Present => empty endDate, currentlyWorking will be true
-   } else if (year4) {
-    // Extract month from fullMatch for MM/YYYY format (look for the second occurrence)
-    const mmMatch = fullMatch.match(/\d{4}\/(\d{2})$/);
-    if (mmMatch) {
-      const month = mmMatch[1];
-      if (parseInt(month, 10) >= 1 && parseInt(month, 10) <= 12) {
-        endDate = `${year4}-${month}`;
-      } else {
-        endDate = year4;
-      }
-    } else {
-      endDate = year4;
-    }
-  } else if (year3) {
-    // Extract month name from fullMatch (second occurrence for end date)
-    // Find the end date portion by looking after the separator
-    const parts = fullMatch.split(/(?:-|–|to)/);
-    if (parts.length >= 2) {
-      const endPart = parts[parts.length - 1].trim();
-      const monthMatch = endPart.match(/^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*/i);
-      if (monthMatch) {
-        const monthKey = monthMatch[1].toLowerCase();
-        const monthNum = MONTH_NAME_TO_NUM[monthKey];
-        if (monthNum) {
-          endDate = `${year3}-${monthNum}`;
-        } else {
-          endDate = year3;
-        }
-      } else {
-        endDate = year3;
-      }
-    } else {
-      endDate = year3;
-    }
-  }
-
-  return { startDate, endDate };
 }
 
 // ============================================================
