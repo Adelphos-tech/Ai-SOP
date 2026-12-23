@@ -284,6 +284,8 @@ async function main() {
     assert.equal(ryneModeLabel("titan"), "Titan");
     assert.equal(ryneModeLabel("apex"), "Apex");
     assert.equal(ryneModeLabel("selective"), "Selective");
+    // detection_only keeps a distinct label — UIs render it WITHOUT the
+    // "Ryne" prefix since Ryne never rewrote that text.
     assert.equal(ryneModeLabel("detection_only"), "Detection");
   });
 

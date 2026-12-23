@@ -654,7 +654,7 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
             <h2 className="text-sm font-semibold text-dvivid-text-primary truncate">
               Humanized SOP {result
                 ? <span className="font-normal text-dvivid-text-muted">· Ryne {modelLabel(result.mode)}{edited !== null ? " · edited" : ""}</span>
-                : edited !== null && <span className="font-normal text-dvivid-text-muted">· {restoredMode ? `Ryne ${ryneModeLabel(restoredMode, models) ?? restoredMode}` : "selective draft"}</span>}
+                : edited !== null && <span className="font-normal text-dvivid-text-muted">· {restoredMode ? `${restoredMode === "detection_only" ? "" : "Ryne "}${ryneModeLabel(restoredMode, models) ?? restoredMode}` : "selective draft"}</span>}
             </h2>
             {(result || edited !== null) && (
               <div className="flex items-center gap-1.5 shrink-0">

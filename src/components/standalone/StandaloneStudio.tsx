@@ -245,7 +245,9 @@ export function StandaloneStudio() {
   const findings = report ? aggregateFindings(report.text, report.passages ?? [], report.scores ?? []) : null;
   // Live pass wins; hydrated/selective runs fall back to the persisted
   // ryneMode. Null → the "· Ryne" suffix is omitted rather than "undefined".
-  const activeModeLabel = ryneModeLabel(humanizeResult?.mode ?? hydratedMode, models);
+  // detection_only runs get no "Ryne" prefix — Ryne never rewrote them.
+  const activeMode = humanizeResult?.mode ?? hydratedMode;
+  const activeModeLabel = ryneModeLabel(activeMode, models);
   const flaggedSentences: ParaFlaggedSentence[] = useMemo(() =>
     (findings?.findings ?? []).map((f: any) => ({
       text: f.text,
@@ -926,7 +928,7 @@ export function StandaloneStudio() {
                     </button>
                   )}
                   <span className={`${docView === "humanized" && humanized != null ? "" : "ml-auto"} text-xs text-dvivid-text-muted`}>
-                    {countWords(editableText || input).toLocaleString()} words{humanized != null && activeModeLabel ? ` · Ryne ${activeModeLabel}` : ""}
+                    {countWords(editableText || input).toLocaleString()} words{humanized != null && activeModeLabel ? ` · ${activeMode === "detection_only" ? "" : "Ryne "}${activeModeLabel}` : ""}
                   </span>
                 </div>
 
