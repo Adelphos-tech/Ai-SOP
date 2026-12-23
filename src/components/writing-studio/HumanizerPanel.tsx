@@ -25,6 +25,7 @@ import { ParagraphTools, type ParaFlaggedSentence } from "./paragraph-tools";
 import { QaAdvisorCard, type QaAudit } from "./qa-advisor-card";
 
 import type { RyneModelSpec } from "@/lib/writing-review/ryne-models";
+import { ryneModeLabel } from "@/lib/writing-review/ryne-mode-label";
 
 type Mode = string;
 
@@ -106,6 +107,9 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
   const [elapsed, setElapsed] = useState(0);
   const [result, setResult] = useState<DocumentHumanizeResult | null>(null);
   const [edited, setEdited] = useState<string | null>(null);
+  // Mode of a run restored via the version selector — result is null in
+  // that case, so the header needs this to avoid a misleading fallback.
+  const [restoredMode, setRestoredMode] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
   const [fineTuning, setFineTuning] = useState(false);
   const [ft, setFt] = useState<FineTuneState>(defaultFineTune());
@@ -142,7 +146,7 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
   const rightRefs = useRef(new Map<string, HTMLElement>());
 
   // A new saved version invalidates any draft built from the old one.
-  useEffect(() => { setResult(null); setEdited(null); setApplied(false); setEditing(false); setDraftCheck(null); setQa(null); setLocked(new Set()); }, [version.id]);
+  useEffect(() => { setResult(null); setEdited(null); setRestoredMode(null); setApplied(false); setEditing(false); setDraftCheck(null); setQa(null); setLocked(new Set()); }, [version.id]);
   useEffect(() => { setReportRuns(readReportRuns(documentId)); }, [documentId]);
   useEffect(() => { onDirtyChange(!!result || edited !== null); }, [result, edited, onDirtyChange]);
   useEffect(() => {
@@ -327,7 +331,7 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
       const data = await res.json().catch(() => ({}));
       if (!res.ok) { setNotice({ tone: "error", text: data.error || "Humanizing could not be completed. Please try again." }); return; }
       const r = data.result as DocumentHumanizeResult;
-      setResult(r); setEdited(null); setApplied(false); setView("humanized");
+      setResult(r); setEdited(null); setRestoredMode(null); setApplied(false); setView("humanized");
       saveRunToHistory(r);
       const warnings = [
         r.wordCountNotice ?? "",
@@ -355,7 +359,7 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
 
   function keepOriginal() {
     if ((edited !== null || applied) && !window.confirm("Discard the humanized draft and keep the original?")) return;
-    setResult(null); setEdited(null); setApplied(false); setEditing(false); setView("original");
+    setResult(null); setEdited(null); setRestoredMode(null); setApplied(false); setEditing(false); setView("original");
     setNotice({ tone: "info", text: "Draft discarded — the original document is unchanged." });
   }
 
@@ -408,6 +412,7 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
       const d = await res.json().catch(() => ({}));
       if (!res.ok || !d.run) return;
       setResult(null);
+      setRestoredMode(d.run.ryneMode ?? null);
       setEdited(d.run.humanizedText);
       setApplied(false);
       setEditing(false);
@@ -561,7 +566,7 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
               <option value="">{runBusy ? "Loading…" : `${pastRuns.length} saved pass${pastRuns.length === 1 ? "" : "es"}…`}</option>
               {pastRuns.map(r => (
                 <option key={r.id} value={r.id}>
-                  v{r.versionNumber} · {modelLabel(r.ryneMode) || r.ryneMode} · {r.humanizedWordCount.toLocaleString()}w · {new Date(r.updatedAt).toLocaleDateString()}
+                  v{r.versionNumber} · {ryneModeLabel(r.ryneMode, models) ?? r.ryneMode} · {r.humanizedWordCount.toLocaleString()}w · {new Date(r.updatedAt).toLocaleDateString()}
                 </option>
               ))}
             </select>
@@ -649,7 +654,7 @@ export default function HumanizerPanel({ version, configured, pricing, apiUrl, d
             <h2 className="text-sm font-semibold text-dvivid-text-primary truncate">
               Humanized SOP {result
                 ? <span className="font-normal text-dvivid-text-muted">· Ryne {modelLabel(result.mode)}{edited !== null ? " · edited" : ""}</span>
-                : edited !== null && <span className="font-normal text-dvivid-text-muted">· selective draft</span>}
+                : edited !== null && <span className="font-normal text-dvivid-text-muted">· {restoredMode ? `Ryne ${ryneModeLabel(restoredMode, models) ?? restoredMode}` : "selective draft"}</span>}
             </h2>
             {(result || edited !== null) && (
               <div className="flex items-center gap-1.5 shrink-0">

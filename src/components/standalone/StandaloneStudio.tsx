@@ -21,6 +21,7 @@ import { consumeHandoff } from "@/lib/writing-review/humanizer-handoff";
 import { aggregateFindings, detectorVerdict } from "@/lib/writing-review/report";
 import type { CorruptionWarning, DocumentHumanizeResult } from "@/lib/writing-review/document-humanizer";
 import type { RyneModelSpec } from "@/lib/writing-review/ryne-models";
+import { ryneModeLabel } from "@/lib/writing-review/ryne-mode-label";
 import type { DetectorId, DetectorScore } from "@/lib/writing-review/types";
 
 type DocView = "humanized" | "original" | "side";
@@ -144,6 +145,10 @@ export function StandaloneStudio() {
   const [applicantQ, setApplicantQ] = useState("");
   const [applicantHits, setApplicantHits] = useState<{ students: any[]; profiles: any[] }>({ students: [], profiles: [] });
   const [activeRun, setActiveRun] = useState<{ id: string; versionNumber: number } | null>(null);
+  // Mode that produced the current draft when no live humanizeResult
+  // exists — set on hydrate (?run=) and selective-run creation so the
+  // context bar never renders "Ryne undefined".
+  const [hydratedMode, setHydratedMode] = useState<string | null>(null);
   // Deep-link/handoff linkage — a student page or profiler card that
   // opened this tab. The badge is informational; versions still group
   // under applicant_key exactly like a manually-picked applicant.
@@ -238,6 +243,9 @@ export function StandaloneStudio() {
   const auditStale = !!audit && audit.text !== auditText;
 
   const findings = report ? aggregateFindings(report.text, report.passages ?? [], report.scores ?? []) : null;
+  // Live pass wins; hydrated/selective runs fall back to the persisted
+  // ryneMode. Null → the "· Ryne" suffix is omitted rather than "undefined".
+  const activeModeLabel = ryneModeLabel(humanizeResult?.mode ?? hydratedMode, models);
   const flaggedSentences: ParaFlaggedSentence[] = useMemo(() =>
     (findings?.findings ?? []).map((f: any) => ({
       text: f.text,
@@ -273,6 +281,7 @@ export function StandaloneStudio() {
     // carried — they still describe this doc); later splices PATCH via
     // the editableText watcher once activeRun lands.
     if (!hadHumanized && !activeRun && !runCreating.current) {
+      setHydratedMode("selective");
       void persistNewRun("selective", input, joined, true);
     }
   }
@@ -280,6 +289,7 @@ export function StandaloneStudio() {
   const resetWorkspace = () => {
     setHumanized(null); setHumanizeResult(null); setReport(null); setAudit(null);
     setLocked(new Set()); setHighlightPara(null); setFullTextEdit(false);
+    setHydratedMode(null);
     editableRef.current = "";
   };
 
@@ -408,6 +418,7 @@ export function StandaloneStudio() {
     setInput(run.originalText);
     setHumanized(run.humanizedText);
     setHumanizeResult(null);
+    setHydratedMode(run.ryneMode ?? null);
     setEditableText(run.humanizedText);
     editableRef.current = run.humanizedText;
     lastSavedText.current = run.humanizedText;
@@ -662,7 +673,7 @@ export function StandaloneStudio() {
     }
     return [...m.entries()];
   }, [runs]);
-  const modeBadge = (m: string) => m === "balanced" ? "Balanced" : m === "titan" ? "Titan" : m === "apex" ? "Apex" : m === "selective" ? "Selective" : "Detection";
+  const modeBadge = (m: string) => ryneModeLabel(m, models) ?? "Detection";
 
   // The workspace (paragraph cards + rails) opens once a humanized
   // draft OR a detection report exists — detection alone upgrades the
@@ -915,7 +926,7 @@ export function StandaloneStudio() {
                     </button>
                   )}
                   <span className={`${docView === "humanized" && humanized != null ? "" : "ml-auto"} text-xs text-dvivid-text-muted`}>
-                    {countWords(editableText || input).toLocaleString()} words{humanized != null ? ` · Ryne ${models.find(m => m.id === humanizeResult?.mode)?.label ?? humanizeResult?.mode}` : ""}
+                    {countWords(editableText || input).toLocaleString()} words{humanized != null && activeModeLabel ? ` · Ryne ${activeModeLabel}` : ""}
                   </span>
                 </div>
 

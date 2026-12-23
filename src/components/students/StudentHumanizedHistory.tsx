@@ -13,6 +13,7 @@ import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { SecondaryButton, EmptyState, LoadingRows } from "@/components/ui";
 import { DETECTOR_NAMES } from "@/components/writing-studio/shared";
+import { ryneModeLabel } from "@/lib/writing-review/ryne-mode-label";
 import { detectorTileVisible } from "@/lib/writing-review/detectors";
 import type { DetectorScore } from "@/lib/writing-review/types";
 
@@ -30,8 +31,7 @@ interface HistoryItem {
   updatedAt: string;
 }
 
-const modeBadge = (m: string) =>
-  m === "balanced" ? "Balanced" : m === "titan" ? "Titan" : m === "apex" ? "Apex" : m === "selective" ? "Selective" : "Detection";
+const modeBadge = (m: string) => ryneModeLabel(m) ?? "Detection";
 
 function download(blob: Blob, name: string) {
   const a = document.createElement("a");

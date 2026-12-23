@@ -18,6 +18,7 @@ import { NextRequest } from "next/server";
 import { GET as listRoute, POST as createRoute } from "../src/app/api/humanizer/history/route";
 import { GET as getRoute, PATCH as patchRoute, DELETE as deleteRoute } from "../src/app/api/humanizer/history/[id]/route";
 import { normalizeApplicantKey, canAccessRun, applicantLockName } from "../src/lib/writing-review/humanizer-history";
+import { ryneModeLabel } from "../src/lib/writing-review/ryne-mode-label";
 
 let pass = 0, fail = 0;
 async function check(name: string, fn: () => void | Promise<void>) {
@@ -273,6 +274,26 @@ async function main() {
     assert.ok(canAccessRun({ id: "c-1", role: "CONSULTANT" } as any, row));
     assert.ok(!canAccessRun({ id: "c-2", role: "CONSULTANT" } as any, row));
     assert.ok(canAccessRun({ id: "c-2", role: "CONSULTANT" } as any, { ...row, student_id: "s" }));
+  });
+
+  /* ---------- hydrated mode-label resolution (the "Ryne undefined"
+   * context-bar regression: hydrateRun stores no humanizeResult, so the
+   * label must resolve from the persisted ryne_mode). ---------- */
+  await check("ryneModeLabel: persisted run modes map to display labels", () => {
+    assert.equal(ryneModeLabel("balanced"), "Balanced");
+    assert.equal(ryneModeLabel("titan"), "Titan");
+    assert.equal(ryneModeLabel("apex"), "Apex");
+    assert.equal(ryneModeLabel("selective"), "Selective");
+    assert.equal(ryneModeLabel("detection_only"), "Detection");
+  });
+
+  await check("ryneModeLabel: registry labels win; missing/unknown → null (omit suffix)", () => {
+    assert.equal(ryneModeLabel("beast", [{ id: "beast", label: "Beast", pricePer1kUsd: 0.5 }]), "Beast");
+    assert.equal(ryneModeLabel("balanced", [{ id: "beast", label: "Beast", pricePer1kUsd: 0.5 }]), "Balanced");
+    assert.equal(ryneModeLabel("not-a-mode"), null);
+    assert.equal(ryneModeLabel(""), null);
+    assert.equal(ryneModeLabel(undefined), null);
+    assert.equal(ryneModeLabel(null), null);
   });
 }
 
